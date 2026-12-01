@@ -66,7 +66,7 @@ init -10 python:
         {"title": '八、语音，使用前请查看自己的语音模型api文档进行配置，这里的设置可能会修改。', "items": [
             {"key": 'GALGAME_VOICE', "default": '0', "desc": '开启后角色台词会先合成语音存到 game/voice/，显示时播放；关闭时不生成语音。', "kind": 'switch', "restart": False},
             {"key": 'GALGAME_VOICE_MODE', "default": 'tts', "desc": '语音类型，tts 为文生声， clone 为声生声。', "kind": 'text', "restart": False},
-            {"key": 'GALGAME_VOICE_API', "default": 'dashscope', "desc": '语音供应商：dashscope（阿里云）、mimo、openai_official 或 other。旧 openai 值保留兼容接口。', "kind": 'text', "restart": False},
+            {"key": 'GALGAME_VOICE_API', "default": 'dashscope', "desc": '语音供应商：dashscope（阿里云）、mimo、deepseek（官方独立 Key）、openai_official 或 other。旧 openai 值保留兼容接口。', "kind": 'text', "restart": False},
             {"key": 'GALGAME_VOICE_ENDPOINT', "default": '', "desc": '语音接口。openai 协议要填完整的 /audio/speech 地址；\n百炼留空默认 https://dashscope.aliyuncs.com/api/v1/services/aigc/multimodal-generation/generation', "kind": 'text', "restart": False},
             {"key": 'GALGAME_VOICE_KEY', "default": '', "desc": '语音密钥，留空复用 GALGAME_KEY', "kind": 'secret', "restart": False},
             {"key": 'GALGAME_VOICE_MODEL', "default": 'qwen3-tts-flash', "desc": '模型：百炼文生声写 qwen3-tts-flash；OpenAI 兼容按服务商填', "kind": 'text', "restart": False},
@@ -118,7 +118,7 @@ init -10 python:
         ]},
         {"title": '十五、调试', "items": [
             {"key": 'GALGAME_DEVELOPER', "default": '0', "desc": '开发者工具与控制台（默认关闭，重启生效；与调试日志开关独立）', "kind": 'switch', "restart": True},
-            {"key": 'GALGAME_DEBUG', "default": '1', "desc": '开启后写 ai_debug.log，验收看日志和 savedata/history.json，不要靠截图；关闭则不写日志。', "kind": 'switch', "restart": False},
+            {"key": 'GALGAME_DEBUG', "default": '1', "desc": '开启后记录调试日志、模型请求摘要和最近 100 条游戏逐拍日志；关闭后停止记录。', "kind": 'switch', "restart": False},
             {"key": 'GALGAME_AUTOSTART', "default": '0', "desc": '开启后跳过主菜单直接进游戏，只给自动化流程用；关闭时正常停在主菜单。', "kind": 'switch', "restart": True},
         ]},
     ]

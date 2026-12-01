@@ -30,6 +30,7 @@ init -5 python:
     import hashlib
     import ipaddress
     import json
+    import math
     import os
     import re
     import shutil
@@ -1647,9 +1648,9 @@ init -5 python:
         % (BEAT_SENTENCES, BEAT_LINES, BEAT_MIN, BEAT_MAX)
     )
     _SHOT_RULE = (
-        "shot 决定人物远近：wide 站得远（人小）、medium 常规、close 走得近（人大）。"
-        "远近跟着剧情走，不要一整段都用同一个。"
-    ) if SHOT_VARY else ""
+        "立绘位置和缩放由后端布局设置决定。只选择角色及其 standing，"
+        "不要输出 shot、坐标、偏移、缩放或 visible_cast；visible_cast 由后端在实际显示时填写。"
+    )
     _NL = chr(10)
 
     def _standing_rule():
@@ -2141,12 +2142,50 @@ init -5 python:
             names = [x.strip() for x in re.split(r"[&＆、,，/]", text) if x.strip()]
         return names, "&".join(names)
 
+    def gal_standing_overrides():
+        try:
+            layouts = json.loads(_cfg("GALGAME_STANDING_LAYOUT", "{}"))
+            if not isinstance(layouts, Mapping):
+                raise ValueError("expected an object keyed by character ID or name")
+            for layout in layouts.values():
+                if not isinstance(layout, Mapping) or set(layout) - {"xpos", "ypos", "zoom"}:
+                    raise ValueError("each character accepts only xpos, ypos and zoom")
+                for key, value in layout.items():
+                    if (isinstance(value, bool) or not isinstance(value, (int, float))
+                            or not math.isfinite(value)):
+                        raise ValueError("layout values must be finite numbers")
+                    if key == "zoom" and value <= 0:
+                        raise ValueError("zoom must be positive")
+                    if key != "zoom" and not 0 <= value <= 1:
+                        raise ValueError("xpos and ypos must be between 0 and 1")
+            return layouts
+        except (ValueError, TypeError, OverflowError) as exc:
+            _debug("GALGAME_STANDING_LAYOUT invalid: %s; using backend defaults" % exc)
+            return {}
+
+    def gal_standing_layout(character, count, slot, overrides):
+        x, zoom = frame_base_layout(count, slot)
+        layout = {"xpos": x, "ypos": 0.0, "xanchor": 0.5, "yanchor": 0.0, "zoom": zoom}
+        persona = resolve_persona(character) or {}
+        custom = overrides.get(persona.get("id"))
+        if custom is None:
+            custom = overrides.get(persona.get("name"), overrides.get(character, {}))
+        layout.update({key: float(value) for key, value in custom.items()})
+        return layout
+
+    def gal_visible_cast():
+        if not renpy.get_screen("stage_hero"):
+            return []
+        return [
+            {"character": item["id"], "file": os.path.basename(item["rel"]), **item["layout"]}
+            for item in getattr(store, "_dyn_cast_meta", None) or []
+        ]
+
     def show_beat(beat):
         scene = beat.get("scene")
         if scene in SCENES and scene != getattr(renpy.store, "_cur_scene", None):
             renpy.scene()
             rel = scene_file(scene)
-            # 背景走 stage_bg 这个常驻 screen，运行时刚生成的图也能立刻用
             renpy.store._dyn_bg = Image(rel) if rel else None
             if not renpy.get_screen("stage_bg"):
                 renpy.show_screen("stage_bg")
@@ -2163,53 +2202,38 @@ init -5 python:
             cast = {str(ch): beat.get("standing")}
         if cast:
             names = list(cast.keys())[:3]
-            # shot 必须进缓存键：同阵容同立绘换镜头时也要重建舞台
-            shot = beat.get("shot", "medium")
-            key = str(shot) + "|" + "|".join("%s:%s" % (n, cast[n]) for n in names)
+            slots = {name: (len(names), i) for i, name in enumerate(names)}
+        else:
+            current = getattr(store, "_dyn_cast_meta", None) or []
+            cast = {item["id"]: item["standing"] for item in current}
+            names = list(cast)
+            slots = {item["id"]: (item["count"], item["slot"]) for item in current}
+        if cast:
+            overrides = gal_standing_overrides()
+            layouts = [gal_standing_layout(name, *slots[name], overrides) for name in names]
+            key = "backend|" + json.dumps(
+                [(name, cast[name], layouts[i]) for i, name in enumerate(names)],
+                ensure_ascii=False, sort_keys=True,
+            )
             if getattr(renpy.store, "_cur_actor", None) != key:
                 items = []
                 meta = []
-                need_probe = False
                 for i, name in enumerate(names):
                     rel = standing_file(name, cast[name])
                     if not rel:
                         continue
-                    if len(names) == 1:
-                        hero_map = {
-                            "wide": renpy.store.heroine_far,
-                            "medium": renpy.store.heroine_pos,
-                            "close": renpy.store.heroine_near,
-                        }
-                        base_at = hero_map.get(shot, renpy.store.heroine_pos)
-                    else:
-                        base_at = _hero_at(len(names), i)
-                    base_x, base_z = frame_base_layout(len(names), i, shot)
-                    w, h = frame_image_size(rel)
-                    plan = frame_plan_for(name, len(names), i, w, h)
-                    at = frame_transform(rel, base_x, base_z, plan) if plan else base_at
-                    if plan:
-                        _debug("frame cached %s dx=%s dy=%s zoom=%s" % (
-                            name, plan.get("dx"), plan.get("dy"), plan.get("zoom"),
-                        ))
-                    else:
-                        need_probe = True
-                    items.append((Image(rel), at))
+                    layout = layouts[i]
+                    items.append((Image(rel), Transform(**layout)))
                     meta.append({
-                        "id": name, "rel": rel, "slot": i, "count": len(names),
-                        "x": base_x, "zoom": base_z, "w": w, "h": h, "at": base_at,
+                        "id": name, "rel": rel, "standing": cast[name],
+                        "count": slots[name][0], "slot": slots[name][1], "layout": layout,
                     })
                 renpy.store._dyn_cast = items
                 renpy.store._dyn_cast_meta = meta
-                # 新角色没有缓存方案时，等这一拍画出来再截图；有方案就直接套用
-                if need_probe and frame_check_on():
-                    renpy.store._frame_probe = {
-                        "cast_key": key, "meta": meta, "ts": time.time(),
-                    }
-                else:
-                    renpy.store._frame_probe = None
                 if not renpy.get_screen("stage_hero"):
                     renpy.show_screen("stage_hero")
                 renpy.store._cur_actor = key
+        beat["visible_cast"] = gal_visible_cast()
 
     def preload_all():
         for name in ("bg " + DEFAULT_SCENE, standing_key(HEROINE_NAME, default_standing(HEROINE))):
@@ -3964,12 +3988,7 @@ init -5 python:
     FRAME_CONF_MIN = 0.4      # 视觉模型置信度低于这个值就不采用
 
     def frame_check_on():
-        if not (DOCTOR_ON and DOCTOR_FRAME):
-            return False
-        if not (DOCTOR_VISION_MODEL or DOCTOR_MODEL):
-            return False
-        endpoint = doctor_endpoint() or ""
-        return bool(doctor_key() or "127.0.0.1" in endpoint or "localhost" in endpoint)
+        return False
 
     def frame_vision_model():
         return DOCTOR_VISION_MODEL or doctor_model()
@@ -4015,10 +4034,9 @@ init -5 python:
         return 920, 1380
 
     def frame_base_layout(count, slot, shot="medium"):
-        """与 script.rpy 的 transform 数值保持一致。"""
+        """后端舞台布局；shot 参数仅为兼容旧调用保留。"""
         if count <= 1:
-            zoom = {"wide": 1.35, "medium": 1.45, "close": 1.6}.get(shot, 1.45)
-            return 0.5, zoom
+            return 0.5, 1.45
         if count == 2:
             return (0.28, 0.72)[min(slot, 1)], 1.35
         return (0.2, 0.5, 0.8)[min(slot, 2)], 1.0
@@ -4248,46 +4266,10 @@ init -5 python:
         renpy.game.persistent.galgame_frame_plans = store_plans
 
     def frame_plan_poll():
-        ready = getattr(renpy.store, "_frame_plan_ready", None)
-        if not ready:
-            return
+        # 旧的异步结果不能覆盖后端布局。
         renpy.store._frame_plan_ready = None
         renpy.store._frame_probe_busy = False
-        probe = ready.get("probe") or {}
-        plans = ready.get("plans") or {}
-        if plans:
-            _frame_store_plans(probe, plans)
-            try:
-                renpy.save_persistent()
-            except Exception as exc:
-                _debug("frame save persistent fail %s" % exc)
-        if ready.get("cast_key") != getattr(renpy.store, "_cur_actor", None):
-            _debug("frame plan stale %s" % ready.get("cast_key"))
-            return
-        meta = getattr(renpy.store, "_dyn_cast_meta", None) or []
-        if not meta or not plans:
-            return
-        changed = False
-        items = []
-        for m in meta:
-            plan = plans.get(m["id"]) or frame_plan_for(
-                m["id"], m["count"], m["slot"], m["w"], m["h"]
-            )
-            if plan:
-                at = frame_transform(m["rel"], m["x"], m["zoom"], plan)
-                if (abs(float(plan.get("dx", 0) or 0)) > 0.5
-                        or abs(float(plan.get("dy", 0) or 0)) > 0.5
-                        or abs(float(plan.get("zoom", 1) or 1) - 1.0) > 0.001):
-                    changed = True
-            else:
-                at = m.get("at")
-            items.append((Image(m["rel"]), at))
-        if changed:
-            renpy.store._dyn_cast = items
-            renpy.restart_interaction()
-            _debug("frame apply %s %s" % (
-                ready.get("source", "vision"), str(plans)[:300],
-            ))
+        renpy.store._frame_probe = None
 
     def frame_probe_worker(probe, png):
         try:
@@ -6119,7 +6101,7 @@ init -5 python:
                 text=text, character=cast_names, speaker=cast_names,
                 standing=asset_id, standings=array(obj(character=text, standing=asset_id)),
                 bgm=asset_id, is_speech=boolean, time=optional_text, place=optional_text,
-                shot=optional_text, mood=asset_id, viewpoint_changed=optional_bool,
+                mood=asset_id, viewpoint_changed=optional_bool,
                 present_characters=array(text),
             )),
             choices=array(obj(
@@ -6201,8 +6183,6 @@ init -5 python:
             if "standings" in beat:
                 beat["standings"] = {entry["character"]: entry["standing"] for entry in beat["standings"]
                                      if "character" in entry and "standing" in entry}
-            if beat.get("shot") is None:
-                beat.pop("shot", None)
         return batch
 
     def _story_request_format(endpoint, model):
@@ -7450,7 +7430,6 @@ init -5 python:
         else:
             voice_state = "queued" if voice_file else "unavailable"
         background = getattr(store, "_cur_scene", None) if getattr(store, "_dyn_bg", None) is not None else None
-        cast = getattr(store, "_dyn_cast_meta", None) if renpy.get_screen("stage_hero") else None
         current_bgm_id = -1
         if renpy.music.get_pos(channel="music") is not None:
             playing_bgm = renpy.music.get_playing(channel="music")
@@ -7466,10 +7445,7 @@ init -5 python:
             "character": rec.get("character") or rec.get("speaker"),
             "standing_id": rec.get("standing"),
             "standings": rec.get("standings") or {},
-            "visible_cast": [
-                {"character": item["id"], "file": os.path.basename(item["rel"])}
-                for item in cast or []
-            ],
+            "visible_cast": gal_visible_cast(),
             "voice_id": os.path.splitext(os.path.basename(voice_file))[0] if voice_file else None,
             "voice_state": voice_state,
             "read_before": seen,
@@ -7510,6 +7486,7 @@ init -5 python:
     config.all_character_callbacks.append(gal_mark_visible_dialogue)
 
     def gal_say_record(who, rec, text, run_id, late_voice=None):
+        rec["visible_cast"] = gal_visible_cast()
         # Keep the unread color until this interaction ends, while retaining
         # fully displayed lines when a load or menu jump interrupts the say.
         store.gal_visible_dialogue = (rec, text, run_id)

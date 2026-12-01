@@ -120,6 +120,16 @@ id：2
 1. 存入`picture/standing/<角色id>/<数字>.webp`。格式有`png` 、`jpg` 、`webp`。
 2. 不支持分差，如果要不同表情要一套衣服存不同表情的立绘，然后在人设卡中描述。
 
+在“游戏设置1 → 场景与镜头 → 各角色立绘位置与缩放”中配置，或在 `options.txt` 中填写：
+
+```text
+GALGAME_STANDING_LAYOUT={"alice":{"xpos":0.25,"ypos":0.0,"zoom":1.2},"bob":{"xpos":0.75,"zoom":1.4}}
+```
+
+将 `alice`、`bob` 换成角色 ID 或名字。`xpos`、`ypos` 是画面比例（0–1），定位立绘图片的顶部中心；`zoom` 是大于 0 的缩放倍数。角色 ID 优先于名字。每个人独立生效；没填的字段沿用单人、双人、三人默认布局，保存后下一拍生效。模型只选择角色和立绘编号，不能通过 `shot` 或构图自愈改变位置、缩放。
+
+实际显示的每拍骨架记录 `visible_cast`，包含角色、图片文件名、位置、锚点和缩放；旁白拍也记录仍在画面上的角色。开启 `GALGAME_DEBUG` 后，`game_beats.log` 同步记录这些数值。
+
 ### 背景图
 
 背景图片放 `picture/scene/<时间>\_<地点>.jpg`。固定时间为day，dusk，night。格式有`png` 、`jpg` 。

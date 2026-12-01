@@ -114,6 +114,16 @@ when to use: surprised while wearing the school uniform
 1. Put them in `picture/standing/<character id>/<number>.webp`. Formats: `png`, `jpg`, `webp`.
 2. No expression variations. If you need different expressions, store a separate sprite for each expression under the same outfit and describe them in the character card.
 
+Configure each character under Game settings 1 → Scene and camera → Character sprite position and scale, or set this in `options.txt`:
+
+```text
+GALGAME_STANDING_LAYOUT={"alice":{"xpos":0.25,"ypos":0.0,"zoom":1.2},"bob":{"xpos":0.75,"zoom":1.4}}
+```
+
+Replace `alice` and `bob` with character IDs or names. `xpos` and `ypos` are screen proportions from 0 to 1, placing the top center of the image; `zoom` is a positive scale multiplier. IDs take precedence over names. Each character has independent settings. Unspecified fields use the default layout for one, two or three characters. Changes apply on the next beat. Models choose characters and sprite IDs; model `shot` values and vision self-healing cannot change placement or scale.
+
+Each displayed beat records its actual `visible_cast`: character, image filename, position, anchors and scale, including characters retained during narration. With `GALGAME_DEBUG` enabled, `game_beats.log` records the same values.
+
 ### Backgrounds
 
 Backgrounds go in `picture/scene/<time>\\_<location>.jpg`. The time is always one of day, dusk, night. Formats: `png`, `jpg`.

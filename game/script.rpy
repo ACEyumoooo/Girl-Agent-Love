@@ -509,7 +509,7 @@ screen ai_option_edit():
             text ai_opt_edit_key size 22 color gal_ui_ink
             $ _edit_item = ai_opt_flat.get(ai_opt_edit_key)
             if _edit_item and _edit_item.get("comment"):
-                text _edit_item["comment"] size 13 color gal_ui_muted xmaximum 780
+                text gal_literal_tags(_edit_item["comment"]) size 13 color gal_ui_muted xmaximum 780 substitute False
             $ _is_secret = "KEY" in (ai_opt_edit_key or "")
             use clip_input("ai_opt_edit_value", 600, _is_secret, 560)
             hbox:
@@ -545,11 +545,6 @@ screen stage_hero():
     if _cast:
         for _d, _at in _cast:
             add _d at _at
-    # 立绘构图自愈：新人上场后截图，等视觉模型回包再改位置
-    if (getattr(store, "_frame_probe", None) is not None
-            or getattr(store, "_frame_probe_busy", False)
-            or getattr(store, "_frame_plan_ready", None) is not None):
-        timer 0.25 repeat True action Function(frame_tick)
 
 screen quick_menu():
     zorder 100

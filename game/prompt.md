@@ -181,6 +181,7 @@
 - character 一律写人物卡里的 name，不写别名。
 - 旁白的 character 写“旁白”，standing 写 null，is_speech 写 false。
 - standing 只能是该角色立绘表里的数字 id，不得编造。
+- 立绘位置和缩放由后端设置决定，不输出 shot、坐标、偏移、缩放或 visible_cast。
 - 人物只做动作不说话时，character 写名字，is_speech 写 false。
 - 单模型模式下，多人同镜同时说话可写“A&B”，standings 写 {"A":1,"B":2}；全员同时说同一句可写“全员”。
 - 导演整合子代理台词时，一个发言拍只对应一位角色，用人物卡中的 name 标记。

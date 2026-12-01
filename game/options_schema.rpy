@@ -34,9 +34,9 @@ init -10 python:
             {"key": 'GALGAME_DOCTOR_INTERVAL', "default": '15', "desc": '后台巡检间隔，秒', "kind": 'int', "restart": False},
             {"key": 'GALGAME_DOCTOR_STALL', "default": '90', "desc": '预取卡住多少秒算异常', "kind": 'int', "restart": False},
             {"key": 'GALGAME_DOCTOR_MAX', "default": '3', "desc": '一局最多调用自愈模型几次，防止无限重试', "kind": 'int', "restart": False},
-            {"key": 'GALGAME_DOCTOR_FRAME', "default": '1', "desc": '开启后在新人上场时截取游戏画面，检查头顶是否被切、两人是否重叠、对话框上方是否露出下半身，再把 dx/dy/zoom 回写到引擎并按角色缓存。需要先开启自愈，并至少填一个能看图的模型；关闭则不检查。', "kind": 'switch', "restart": False},
-            {"key": 'GALGAME_DOCTOR_VISION_MODEL', "default": '', "desc": '构图检查用的视觉模型；留空用 GALGAME_DOCTOR_MODEL\n文本模型看不了图，这里要填支持图片输入的模型', "kind": 'text', "restart": False},
-            {"key": 'GALGAME_DOCTOR_FRAME_MAX', "default": '8', "desc": '一局最多检查几次立绘构图，防止反复调用', "kind": 'int', "restart": False},
+            {"key": 'GALGAME_DOCTOR_FRAME', "default": '1', "desc": '旧版构图自愈兼容项，现已停用。模型和旧构图缓存均不再修改立绘位置或缩放。', "kind": 'switch', "restart": False},
+            {"key": 'GALGAME_DOCTOR_VISION_MODEL', "default": '', "desc": '旧版构图模型兼容项，现已停用，不再发起构图模型请求。', "kind": 'text', "restart": False},
+            {"key": 'GALGAME_DOCTOR_FRAME_MAX', "default": '8', "desc": '旧版构图次数兼容项，现已停用。', "kind": 'int', "restart": False},
             {"key": 'GALGAME_HARNESS_SELF_HEAL', "default": '1', "desc": '开启后允许 harness 自己修复坏响应；关闭时只由引擎按上面的开关处理。', "kind": 'switch', "restart": False},
         ]},
         {"title": '五、多智能体', "items": [
@@ -66,7 +66,7 @@ init -10 python:
         {"title": '八、语音，使用前请查看自己的语音模型api文档进行配置，这里的设置可能会修改。', "items": [
             {"key": 'GALGAME_VOICE', "default": '0', "desc": '开启后角色台词会先合成语音存到 game/voice/，显示时播放；关闭时不生成语音。', "kind": 'switch', "restart": False},
             {"key": 'GALGAME_VOICE_MODE', "default": 'tts', "desc": '语音类型，tts 为文生声， clone 为声生声。', "kind": 'text', "restart": False},
-            {"key": 'GALGAME_VOICE_API', "default": 'dashscope', "desc": '语音供应商：dashscope（阿里云）、mimo、openai_official 或 other。旧 openai 值保留兼容接口。', "kind": 'text', "restart": False},
+            {"key": 'GALGAME_VOICE_API', "default": 'dashscope', "desc": '语音供应商：dashscope（阿里云）、mimo、deepseek（官方独立 Key）、openai_official 或 other。旧 openai 值保留兼容接口。', "kind": 'text', "restart": False},
             {"key": 'GALGAME_VOICE_ENDPOINT', "default": '', "desc": '语音接口。openai 协议要填完整的 /audio/speech 地址；\n百炼留空默认 https://dashscope.aliyuncs.com/api/v1/services/aigc/multimodal-generation/generation', "kind": 'text', "restart": False},
             {"key": 'GALGAME_VOICE_KEY', "default": '', "desc": '语音密钥，留空复用 GALGAME_KEY', "kind": 'secret', "restart": False},
             {"key": 'GALGAME_VOICE_MODEL', "default": 'qwen3-tts-flash', "desc": '模型：百炼文生声写 qwen3-tts-flash；OpenAI 兼容按服务商填', "kind": 'text', "restart": False},
@@ -86,10 +86,11 @@ init -10 python:
             {"key": 'GALGAME_HISTORY_FEED', "default": '8', "desc": '每次请求喂给模型最近多少拍', "kind": 'int', "restart": False},
         ]},
         {"title": '十、场景与镜头', "items": [
+            {"key": 'GALGAME_STANDING_LAYOUT', "default": '{}', "desc": '按角色 ID 或名字配置立绘，例如 {"alice":{"xpos":0.25,"ypos":0.0,"zoom":1.2},"bob":{"xpos":0.75,"zoom":1.4}}。xpos/ypos 为画面比例 0–1，分别定位图片顶部中心；zoom 为正数倍数。角色 ID 优先，未设置的字段沿用单人/双人/三人默认布局，下一拍生效。', "kind": 'text', "restart": False},
             {"key": 'GALGAME_SCENE_MIN_STAY', "default": '5', "desc": '同一背景至少停留多少拍才允许切换，防止背景来回跳', "kind": 'int', "restart": False},
             {"key": 'GALGAME_SCENE_LOCK', "default": '1', "desc": '开启后模型只能在 day / dusk / night 里选，一批最多换一次，并且要满足最短停留；目标组合没有图就保持当前场景。关闭后每拍都可以跟着模型给的 time/place 换。', "kind": 'switch', "restart": False},
             {"key": 'GALGAME_BGM_MIN_STAY', "default": '5', "desc": 'BGM 最少停留多少拍，防止模型频繁切换', "kind": 'int', "restart": False},
-            {"key": 'GALGAME_SHOT_VARY', "default": '1', "desc": '开启后镜头会有变化（wide / medium / close），决定立绘远近；关闭时镜头固定。', "kind": 'switch', "restart": False},
+            {"key": 'GALGAME_SHOT_VARY', "default": '1', "desc": '旧版兼容项，现已停用。立绘位置和缩放统一由后端 frame_base_layout 设置，模型输出的 shot 不再生效。', "kind": 'switch', "restart": False},
         ]},
         {"title": '十一、剧情节奏', "items": [
             {"key": 'GALGAME_PLAN_AHEAD', "default": '40', "desc": '滚动预生成的窗口', "kind": 'int', "restart": False},
@@ -118,7 +119,7 @@ init -10 python:
         ]},
         {"title": '十五、调试', "items": [
             {"key": 'GALGAME_DEVELOPER', "default": '0', "desc": '开发者工具与控制台（默认关闭，重启生效；与调试日志开关独立）', "kind": 'switch', "restart": True},
-            {"key": 'GALGAME_DEBUG', "default": '1', "desc": '开启后写 ai_debug.log，验收看日志和 savedata/history.json，不要靠截图；关闭则不写日志。', "kind": 'switch', "restart": False},
+            {"key": 'GALGAME_DEBUG', "default": '1', "desc": '开启后记录调试日志、模型请求摘要和最近 100 条游戏逐拍日志；关闭后停止记录。', "kind": 'switch', "restart": False},
             {"key": 'GALGAME_AUTOSTART', "default": '0', "desc": '开启后跳过主菜单直接进游戏，只给自动化流程用；关闭时正常停在主菜单。', "kind": 'switch', "restart": True},
         ]},
     ]

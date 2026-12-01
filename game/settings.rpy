@@ -34,7 +34,8 @@ init 5 python:
         "GALGAME_TEMP_CAST_MAX": "临时配角上限",
         "GALGAME_SCENE_MIN_STAY": "场景最短停留",
         "GALGAME_SCENE_LOCK": "场景锁定",
-        "GALGAME_SHOT_VARY": "镜头变化",
+        "GALGAME_SHOT_VARY": "镜头变化（旧版兼容）",
+        "GALGAME_STANDING_LAYOUT": "各角色立绘位置与缩放",
         "GALGAME_SUMMARY_KEEP": "压缩保留拍数",
         "GALGAME_PLAN_AHEAD": "每批拍数",
         "GALGAME_BEAT_MIN": "每拍最少字数",
@@ -104,7 +105,7 @@ init 5 python:
     SETTINGS_ADV_CHOICES = {
         "GALGAME_VOICE_MODE": [("tts", "TTS"), ("clone", "克隆")],
         "GALGAME_VOICE_LANG": [("Chinese", "中文"), ("Japanese", "日语"), ("English", "英文")],
-        "GALGAME_VOICE_API": [("dashscope", "阿里云"), ("mimo", "MiMo"), ("openai_official", "OpenAI"), ("other", "其他")],
+        "GALGAME_VOICE_API": [("dashscope", "阿里云"), ("mimo", "MiMo"), ("deepseek", "DeepSeek 官方"), ("openai_official", "OpenAI"), ("other", "其他")],
         "GALGAME_HOST": [("harness", "Harness"), ("", "直接启动")],
     }
 
@@ -123,7 +124,7 @@ init 5 python:
                 "GALGAME_AUTO_CHARACTER", "GALGAME_AUTO_CHARACTER_MAX",
                 "GALGAME_TEMP_CAST_MAX",
             ]),
-            ("场景与镜头", ["GALGAME_SCENE_MIN_STAY", "GALGAME_SCENE_LOCK", "GALGAME_SHOT_VARY"]),
+            ("场景与镜头", ["GALGAME_SCENE_MIN_STAY", "GALGAME_SCENE_LOCK", "GALGAME_STANDING_LAYOUT"]),
             ("上下文与记忆", ["GALGAME_SUMMARY_KEEP"]),
             ("剧情节奏", [
                 "GALGAME_PLAN_AHEAD", "GALGAME_BEAT_MIN", "GALGAME_BEAT_MAX",
@@ -977,7 +978,8 @@ init 5 python:
         if not val:
             return "（空）"
         flat = val.replace(chr(10), " ")
-        return flat if len(flat) <= 46 else flat[:46] + "…"
+        flat = flat if len(flat) <= 46 else flat[:46] + "…"
+        return gal_literal_text(flat) if key == "GALGAME_STANDING_LAYOUT" else flat
 
     def settings_advanced_set(key, value):
         settings_set(key, value, refresh=False)
@@ -991,8 +993,8 @@ init 5 python:
 
     def settings_voice_api_changed(value):
         """切换语音协议时，把明显不匹配的端点和模型换成对应服务的默认值。"""
-        if value in ("mimo", "openai_official"):
-            model = "mimo-v2.5-tts" if value == "mimo" else "gpt-4o-mini-tts"
+        if value in ("mimo", "deepseek", "openai_official"):
+            model = "mimo-v2.5-tts" if value == "mimo" else "deepseek-tts" if value == "deepseek" else "gpt-4o-mini-tts"
             settings_set("GALGAME_VOICE_MODEL", model, refresh=False)
             return
         if value == "other":
@@ -1851,6 +1853,8 @@ screen settings_value_edit():
             text settings_edit_key size player_text_size(16) color gal_ui_accent
             if _is_secret:
                 text "密钥会写进同目录的 key.txt。" size player_text_size(12) color gal_ui_muted
+            if settings_edit_key == "GALGAME_STANDING_LAYOUT":
+                text gal_literal_tags(OPTIONS_DESCS[settings_edit_key]) size player_text_size(12) color gal_ui_muted substitute False
             use clip_input("settings_edit_value", 620, _is_secret, 580, False, True)
             hbox:
                 spacing 16

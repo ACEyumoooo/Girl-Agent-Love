@@ -97,14 +97,13 @@ GALGAME_DOCTOR_STALL=90
 # 一局最多调用自愈模型几次，防止无限重试
 GALGAME_DOCTOR_MAX=3
 
-# 开启后在新人上场时截取游戏画面，检查头顶是否被切、两人是否重叠、对话框上方是否露出下半身，再把 dx/dy/zoom 回写到引擎并按角色缓存。需要先开启自愈，并至少填一个能看图的模型；关闭则不检查。
+# 旧版构图自愈兼容项，现已停用。模型和旧构图缓存均不再修改立绘位置或缩放。
 GALGAME_DOCTOR_FRAME=1
 
-# 构图检查用的视觉模型；留空用 GALGAME_DOCTOR_MODEL
-# 文本模型看不了图，这里要填支持图片输入的模型
+# 旧版构图模型兼容项，现已停用，不再发起构图模型请求。
 GALGAME_DOCTOR_VISION_MODEL=
 
-# 一局最多检查几次立绘构图，防止反复调用
+# 旧版构图次数兼容项，现已停用。
 GALGAME_DOCTOR_FRAME_MAX=8
 
 # 开启后允许 harness 自己修复坏响应；关闭时只由引擎按上面的开关处理。
@@ -258,8 +257,13 @@ GALGAME_SCENE_LOCK=1
 # BGM 最少停留多少拍，防止模型频繁切换
 GALGAME_BGM_MIN_STAY=5
 
-# 开启后镜头会有变化（wide / medium / close），决定立绘远近；关闭时镜头固定。
+# 旧版兼容项，现已停用。立绘位置和缩放统一由后端 frame_base_layout 设置，模型输出的 shot 不再生效。
 GALGAME_SHOT_VARY=1
+
+# 每个角色单独设置立绘位置和缩放，角色 ID 优先于名字；未设置的字段使用后端默认布局。
+# xpos/ypos 为 0–1 的画面比例，定位图片顶部中心；zoom 为正数倍数；保存后下一拍生效。
+# 示例：{"alice":{"xpos":0.25,"ypos":0.0,"zoom":1.2},"bob":{"xpos":0.75,"zoom":1.4}}
+GALGAME_STANDING_LAYOUT={}
 
 # ============================================================
 # 十一、剧情节奏
@@ -324,7 +328,7 @@ GALGAME_FONT=
 # 十五、调试
 # ============================================================
 
-# 开启后写 ai_debug.log，验收看日志和 savedata/history.json，不要靠截图；关闭则不写日志。
+# 开启后记录调试日志、模型请求摘要和最近 100 条游戏逐拍日志；关闭后停止记录。
 GALGAME_DEBUG=1
 
 # 开启后跳过主菜单直接进游戏，只给自动化流程用；关闭时正常停在主菜单。
@@ -468,3 +472,7 @@ GALGAME_KEY_REPLAY=F9
 # 语音收藏
 GALGAME_KEY_FAV=V
 
+
+# 1.1-b：deepseek 使用官方独立 /v1/tools/tts 与独立语音 Key，音色 stella/tide。
+# 百炼 qwen3-tts-flash、MiMo 标准 mimo-v2.5-tts 系统音色支持增量播放。
+# OpenAI 官方 Speech 于 2027-01-06 退役；Realtime 未启用。

@@ -22,11 +22,15 @@
 
 init -5 python:
     import builtins
+    import gal_voice_stream
+    from collections import deque
     from collections.abc import Mapping
+    from datetime import datetime, timedelta, timezone
     import base64
     import hashlib
     import ipaddress
     import json
+    import math
     import os
     import re
     import shutil
@@ -826,6 +830,7 @@ init -5 python:
     def voice_provider_endpoint(api, endpoint):
         return {
             "mimo": "https://api.xiaomimimo.com/v1/chat/completions",
+            "deepseek": "https://api.deepseek.com/v1/tools/tts",
             "openai_official": "https://api.openai.com/v1/audio/speech",
             "dashscope": endpoint if "/api/v1/" in endpoint and ".maas.aliyuncs.com/" in endpoint else "https://dashscope.aliyuncs.com/api/v1/services/aigc/multimodal-generation/generation",
         }.get(api, endpoint)
@@ -834,13 +839,13 @@ init -5 python:
     # 协议：openai 走 OpenAI 兼容 /audio/speech；dashscope 走阿里云百炼。
     # 没写 GALGAME_VOICE_API 时按端点自动认。
     VOICE_API = (_cfg("GALGAME_VOICE_API", "") or "").strip().lower()
-    if VOICE_API not in ("openai", "dashscope", "mimo", "openai_official", "other"):
+    if VOICE_API not in ("openai", "dashscope", "mimo", "deepseek", "openai_official", "other"):
         VOICE_API = "dashscope" if (
             "dashscope" in VOICE_ENDPOINT or "aliyuncs.com" in VOICE_ENDPOINT
         ) else "openai"
     VOICE_ENDPOINT = voice_provider_endpoint(VOICE_API, VOICE_ENDPOINT)
-    VOICE_KEY = _cfg("GALGAME_VOICE_KEY") or ("" if VOICE_API in ("mimo", "openai_official") else AI_KEY)
-    _VOICE_DEFAULT_MODEL = "qwen3-tts-flash" if VOICE_API == "dashscope" else "mimo-v2.5-tts" if VOICE_API == "mimo" else "tts-1"
+    VOICE_KEY = _cfg("GALGAME_VOICE_KEY") or ("" if VOICE_API in ("mimo", "deepseek", "openai_official") else AI_KEY)
+    _VOICE_DEFAULT_MODEL = "qwen3-tts-flash" if VOICE_API == "dashscope" else "mimo-v2.5-tts" if VOICE_API == "mimo" else "deepseek-tts" if VOICE_API == "deepseek" else "tts-1"
     VOICE_MODEL = _cfg("GALGAME_VOICE_MODEL") or _VOICE_DEFAULT_MODEL
     # 百炼文生声只能选固定音色，不能读自由描述；人物卡 frontmatter 可写 voice_name。
     VOICE_NAME = _cfg("GALGAME_VOICE_NAME", "Cherry")
@@ -1643,9 +1648,9 @@ init -5 python:
         % (BEAT_SENTENCES, BEAT_LINES, BEAT_MIN, BEAT_MAX)
     )
     _SHOT_RULE = (
-        "shot 决定人物远近：wide 站得远（人小）、medium 常规、close 走得近（人大）。"
-        "远近跟着剧情走，不要一整段都用同一个。"
-    ) if SHOT_VARY else ""
+        "立绘位置和缩放由后端布局设置决定。只选择角色及其 standing，"
+        "不要输出 shot、坐标、偏移、缩放或 visible_cast；visible_cast 由后端在实际显示时填写。"
+    )
     _NL = chr(10)
 
     def _standing_rule():
@@ -2137,12 +2142,50 @@ init -5 python:
             names = [x.strip() for x in re.split(r"[&＆、,，/]", text) if x.strip()]
         return names, "&".join(names)
 
+    def gal_standing_overrides():
+        try:
+            layouts = json.loads(_cfg("GALGAME_STANDING_LAYOUT", "{}"))
+            if not isinstance(layouts, Mapping):
+                raise ValueError("expected an object keyed by character ID or name")
+            for layout in layouts.values():
+                if not isinstance(layout, Mapping) or set(layout) - {"xpos", "ypos", "zoom"}:
+                    raise ValueError("each character accepts only xpos, ypos and zoom")
+                for key, value in layout.items():
+                    if (isinstance(value, bool) or not isinstance(value, (int, float))
+                            or not math.isfinite(value)):
+                        raise ValueError("layout values must be finite numbers")
+                    if key == "zoom" and value <= 0:
+                        raise ValueError("zoom must be positive")
+                    if key != "zoom" and not 0 <= value <= 1:
+                        raise ValueError("xpos and ypos must be between 0 and 1")
+            return layouts
+        except (ValueError, TypeError, OverflowError) as exc:
+            _debug("GALGAME_STANDING_LAYOUT invalid: %s; using backend defaults" % exc)
+            return {}
+
+    def gal_standing_layout(character, count, slot, overrides):
+        x, zoom = frame_base_layout(count, slot)
+        layout = {"xpos": x, "ypos": 0.0, "xanchor": 0.5, "yanchor": 0.0, "zoom": zoom}
+        persona = resolve_persona(character) or {}
+        custom = overrides.get(persona.get("id"))
+        if custom is None:
+            custom = overrides.get(persona.get("name"), overrides.get(character, {}))
+        layout.update({key: float(value) for key, value in custom.items()})
+        return layout
+
+    def gal_visible_cast():
+        if not renpy.get_screen("stage_hero"):
+            return []
+        return [
+            {"character": item["id"], "file": os.path.basename(item["rel"]), **item["layout"]}
+            for item in getattr(store, "_dyn_cast_meta", None) or []
+        ]
+
     def show_beat(beat):
         scene = beat.get("scene")
         if scene in SCENES and scene != getattr(renpy.store, "_cur_scene", None):
             renpy.scene()
             rel = scene_file(scene)
-            # 背景走 stage_bg 这个常驻 screen，运行时刚生成的图也能立刻用
             renpy.store._dyn_bg = Image(rel) if rel else None
             if not renpy.get_screen("stage_bg"):
                 renpy.show_screen("stage_bg")
@@ -2159,53 +2202,38 @@ init -5 python:
             cast = {str(ch): beat.get("standing")}
         if cast:
             names = list(cast.keys())[:3]
-            # shot 必须进缓存键：同阵容同立绘换镜头时也要重建舞台
-            shot = beat.get("shot", "medium")
-            key = str(shot) + "|" + "|".join("%s:%s" % (n, cast[n]) for n in names)
+            slots = {name: (len(names), i) for i, name in enumerate(names)}
+        else:
+            current = getattr(store, "_dyn_cast_meta", None) or []
+            cast = {item["id"]: item["standing"] for item in current}
+            names = list(cast)
+            slots = {item["id"]: (item["count"], item["slot"]) for item in current}
+        if cast:
+            overrides = gal_standing_overrides()
+            layouts = [gal_standing_layout(name, *slots[name], overrides) for name in names]
+            key = "backend|" + json.dumps(
+                [(name, cast[name], layouts[i]) for i, name in enumerate(names)],
+                ensure_ascii=False, sort_keys=True,
+            )
             if getattr(renpy.store, "_cur_actor", None) != key:
                 items = []
                 meta = []
-                need_probe = False
                 for i, name in enumerate(names):
                     rel = standing_file(name, cast[name])
                     if not rel:
                         continue
-                    if len(names) == 1:
-                        hero_map = {
-                            "wide": renpy.store.heroine_far,
-                            "medium": renpy.store.heroine_pos,
-                            "close": renpy.store.heroine_near,
-                        }
-                        base_at = hero_map.get(shot, renpy.store.heroine_pos)
-                    else:
-                        base_at = _hero_at(len(names), i)
-                    base_x, base_z = frame_base_layout(len(names), i, shot)
-                    w, h = frame_image_size(rel)
-                    plan = frame_plan_for(name, len(names), i, w, h)
-                    at = frame_transform(rel, base_x, base_z, plan) if plan else base_at
-                    if plan:
-                        _debug("frame cached %s dx=%s dy=%s zoom=%s" % (
-                            name, plan.get("dx"), plan.get("dy"), plan.get("zoom"),
-                        ))
-                    else:
-                        need_probe = True
-                    items.append((Image(rel), at))
+                    layout = layouts[i]
+                    items.append((Image(rel), Transform(**layout)))
                     meta.append({
-                        "id": name, "rel": rel, "slot": i, "count": len(names),
-                        "x": base_x, "zoom": base_z, "w": w, "h": h, "at": base_at,
+                        "id": name, "rel": rel, "standing": cast[name],
+                        "count": slots[name][0], "slot": slots[name][1], "layout": layout,
                     })
                 renpy.store._dyn_cast = items
                 renpy.store._dyn_cast_meta = meta
-                # 新角色没有缓存方案时，等这一拍画出来再截图；有方案就直接套用
-                if need_probe and frame_check_on():
-                    renpy.store._frame_probe = {
-                        "cast_key": key, "meta": meta, "ts": time.time(),
-                    }
-                else:
-                    renpy.store._frame_probe = None
                 if not renpy.get_screen("stage_hero"):
                     renpy.show_screen("stage_hero")
                 renpy.store._cur_actor = key
+        beat["visible_cast"] = gal_visible_cast()
 
     def preload_all():
         for name in ("bg " + DEFAULT_SCENE, standing_key(HEROINE_NAME, default_standing(HEROINE))):
@@ -2578,7 +2606,7 @@ init -5 python:
             output.writeframes(pcm)
         return buffer.getvalue()
 
-    def _post_audio(url, payload, key, timeout, dashscope_sse=False):
+    def _post_audio(url, payload, key, timeout, dashscope_sse=False, stream_protocol=None):
         _check_url(url, allow_private=True)
         req = urllib.request.Request(
             url, data=json.dumps(payload).encode("utf-8"), method="POST"
@@ -2594,8 +2622,15 @@ init -5 python:
         started = time.monotonic()
         try:
             with _open_url(req, timeout, allow_private=True) as resp:
-                raw = _read_limited(resp, 50 * 1024 * 1024, time.time() + timeout)
                 ctype = (resp.headers.get("Content-Type") or "").lower()
+                session = getattr(gal_voice_log_context, "session", None)
+                if session is not None and (dashscope_sse or stream_protocol):
+                    expected_type = "audio/pcm" if stream_protocol == "deepseek" else "text/event-stream"
+                    if ctype.split(";", 1)[0].strip() != expected_type:
+                        raise RuntimeError("语音流没有返回 SSE")
+                    return gal_voice_stream.receive(resp, stream_protocol or "dashscope",
+                                                    session, timeout, gal_voice_stage_log)
+                raw = _read_limited(resp, 50 * 1024 * 1024, time.time() + timeout)
                 http_code = resp.getcode()
         except urllib.error.HTTPError as exc:
             with exc:
@@ -2737,9 +2772,15 @@ init -5 python:
         return _post_audio(url, payload, VOICE_KEY, VOICE_TIMEOUT)
 
     def _voice_bytes(text, character):
+        if VOICE_API == "openai_official" or voice_log_host(VOICE_ENDPOINT) == "api.openai.com":
+            if datetime.now(timezone(timedelta(hours=8))).date().isoformat() >= "2027-01-06":
+                raise RuntimeError("OpenAI Speech 已退役；Realtime 逐字朗读与取消尚未验证")
         desc = _voice_prompt(character)
         if VOICE_API == "mimo":
-            audio = {"format": VOICE_FORMAT}
+            streaming = gal_voice_stream_enabled(character)
+            audio = {"format": "pcm16" if streaming else VOICE_FORMAT}
+            if streaming:
+                audio["voice"] = _voice_name(character) if _voice_name(character) != "Cherry" else "mimo_default"
             if VOICE_MODE == "clone":
                 ref = _voice_ref(character)
                 if not ref:
@@ -2752,7 +2793,17 @@ init -5 python:
                 audio["voice"] = sample
             return _post_audio(VOICE_ENDPOINT, {"model": VOICE_MODEL,
                 "messages": [{"role": "assistant", "content": text}],
-                "audio": audio, "stream": False}, VOICE_KEY, VOICE_TIMEOUT)
+                "audio": audio, "stream": streaming}, VOICE_KEY, VOICE_TIMEOUT,
+                stream_protocol="mimo" if streaming else None)
+        if VOICE_API == "deepseek":
+            if VOICE_MODE != "tts":
+                raise ValueError("DeepSeek 官方 TTS 只支持系统音色")
+            voice = _voice_name(character)
+            if voice == "Cherry":
+                voice = "stella"
+            return _post_audio(VOICE_ENDPOINT, {"text": text, "voice_id": voice,
+                "format": "pcm", "filter_markdown": False}, VOICE_KEY, VOICE_TIMEOUT,
+                stream_protocol="deepseek")
         if VOICE_API == "openai_official":
             voice = _voice_name(character)
             if VOICE_MODE == "clone":
@@ -2844,18 +2895,29 @@ init -5 python:
         except OSError:
             pass
 
+    def gal_voice_stage_log(stage, session):
+        now = time.monotonic()
+        gal_request_log("event=voice.stage stage=%s job=%s turn=%s mono_ms=%d elapsed_ms=%d" %
+                        (stage, session.job, session.turn, now * 1000,
+                         (now - session.enqueued) * 1000))
+
     def _run_voice(jobs):
         import hashlib
         for turn, character, rel, text in jobs:
-            job = uuid.uuid4().hex
+            session = gal_voice_stream.sessions[rel]
+            job = session.job
             gal_voice_log_context.job = job
+            gal_voice_log_context.session = session
             try:
                 gal_request_log("event=voice.input job=%s turn=%s voice_path=%s text_chars=%d text_sha256=%s" %
                                 (job, turn, rel, len(text), hashlib.sha256(text.encode("utf-8")).hexdigest()))
                 if rel != gal_voice_path(character, text):
                     gal_request_log("event=voice.file status=stale job=%s turn=%s" % (job, turn))
                     continue
+                session.check()
+                gal_voice_stage_log("request", session)
                 raw = _voice_bytes(text, character)
+                session.check()
                 if rel != gal_voice_path(character, text):
                     gal_request_log("event=voice.file status=stale job=%s turn=%s" % (job, turn))
                     continue
@@ -2865,13 +2927,25 @@ init -5 python:
                 if not full:
                     raise RuntimeError("语音路径越界：%s" % rel)
                 os.makedirs(os.path.dirname(full), exist_ok=True)
-                _atomic_write_bytes(full, raw)
+                with session.condition:
+                    session.check()
+                    _atomic_write_bytes(full, raw)
+                gal_voice_stage_log("saved", session)
                 gal_request_log("event=voice.file status=saved job=%s turn=%s voice_path=%s bytes=%d mono_ms=%d" % (job, turn, rel, len(raw), time.monotonic() * 1000))
             except Exception as exc:
+                session.failed = True
                 gal_request_log("event=voice.file status=error job=%s turn=%s error_type=%s" % (job, turn, type(exc).__name__))
             finally:
+                with session.condition:
+                    session.done = True
+                    if session.audio_format is not None and not session.cancelled:
+                        session.fill()
+                    session.condition.notify_all()
                 gal_voice_log_context.job = None
+                gal_voice_log_context.session = None
                 _voice_pending_remove(rel)
+                if (session.cancelled or not session.claimed) and gal_voice_stream.sessions.get(rel) is session:
+                    gal_voice_stream.sessions.pop(rel, None)
         _voice_cache_trim()
 
     VOICE_CACHE_MAX = 4000
@@ -2926,6 +3000,16 @@ init -5 python:
         except Exception as exc:
             _debug("voice cache cleanup fail %s" % exc)
 
+    def gal_voice_stream_enabled(character):
+        if VOICE_MODE != "tts":
+            return False
+        if VOICE_API == "dashscope":
+            return VOICE_MODEL == "qwen3-tts-flash"
+        if VOICE_API == "mimo":
+            return (VOICE_MODEL == "mimo-v2.5-tts" and _voice_name(character) in
+                    ("Cherry", "mimo_default", "冰糖", "茉莉", "苏打", "白桦", "Mia", "Chloe", "Milo", "Dean"))
+        return VOICE_API == "deepseek"
+
     def gal_voice_path(ch, text):
         identity = [
             str(ch), text, VOICE_MODE, VOICE_MODEL, VOICE_API, VOICE_LANG,
@@ -2937,7 +3021,11 @@ init -5 python:
                 identity.extend([VOICE_CLONE_MODEL, VOICE_CLONE_WS, VOICE_CLONE_PREFIX])
         seed = json.dumps(identity, ensure_ascii=False, separators=(",", ":"))
         digest = hashlib.sha256(seed.encode("utf-8")).hexdigest()[:32]
-        ext = "wav" if VOICE_API == "dashscope" else VOICE_FORMAT
+        ext = "wav" if VOICE_API == "dashscope" or gal_voice_stream_enabled(ch) else VOICE_FORMAT
+        if ext != VOICE_FORMAT:
+            legacy = "voice/%s/%s.%s" % (_voice_dir(ch), digest, VOICE_FORMAT)
+            if _voice_file_ready(legacy):
+                return legacy
         return "voice/%s/%s.%s" % (_voice_dir(ch), digest, ext)
 
     def ensure_voice(st, records):
@@ -2985,21 +3073,16 @@ init -5 python:
             jobs.append((rec.get("turn"), ch, rel, text))
         if not jobs:
             return
-        box = {"done": False, "started": time.time()}
-        renpy.store._voice_box = box
-        t = threading.Thread(target=_guard(lambda: _run_voice(jobs), box))
-        t.daemon = True
-        try:
-            t.start()
-        except Exception:
-            for _turn, _character, _rel, _text in jobs:
-                _voice_pending_remove(_rel)
-            raise
-        threads = [x for x in (getattr(renpy.store, "_voice_threads", None) or []) if x.is_alive()]
-        threads.append(t)
-        renpy.store._voice_threads = threads
-        renpy.store._voice_thread = t
-        _debug("voice queue %d" % len(jobs))
+        for job in jobs:
+            rel = job[2]
+            session = gal_voice_stream.Session(uuid.uuid4().hex, job[0])
+            gal_voice_stream.sessions[rel] = session
+            gal_voice_stage_log("enqueue", session)
+            session.work = job
+            session.future = gal_voice_stream.executor.submit(_run_voice, [job])
+        for rel, session in list(gal_voice_stream.sessions.items()):
+            if session.done and rel not in seen and not session.claimed:
+                del gal_voice_stream.sessions[rel]
 
     def gal_record_voice(rec, st):
         if not VOICE_ON or not rec.get("is_speech") or "gal_cast_source" in rec:
@@ -3028,6 +3111,12 @@ init -5 python:
             _fix_wav_file(full)
         try:
             if immediate:
+                pending = getattr(store, "gal_late_voice", None)
+                if pending is not None:
+                    session = gal_voice_stream.sessions.get(pending[5])
+                    if session is not None:
+                        session.cancel()
+                    store.gal_late_voice = None
                 # 历史/收藏里点击播放：当前没有下一次 say，直接播
                 renpy.sound.play(rel, channel="voice")
             else:
@@ -3245,6 +3334,11 @@ init -5 python:
 
     gal_debug_lock = threading.Lock()
     gal_voice_log_context = threading.local()
+    GAL_LOG_TIMEZONE = timezone(timedelta(hours=8))
+    GAL_BEAT_LOG_LIMIT = 100
+
+    def gal_log_timestamp():
+        return datetime.now(GAL_LOG_TIMEZONE).isoformat(timespec="milliseconds")
 
     def gal_request_log(msg):
         gal_write_log("model_requests.log", msg)
@@ -3265,9 +3359,31 @@ init -5 python:
                             os.replace(source, path + ".%d" % (index + 1))
                     os.replace(path, path + ".1")
                 with open(path, "a", encoding="utf-8") as f:
-                    f.write(time.strftime("%Y-%m-%dT%H:%M:%S%z ") + str(msg).replace("\r", " ").replace("\n", " ") + "\n")
+                    f.write(gal_log_timestamp() + " " + str(msg).replace("\r", " ").replace("\n", " ") + "\n")
         except OSError:
             pass
+
+    def gal_write_beat_log(entry, previous=None):
+        if not _on("GALGAME_DEBUG", "0"):
+            return
+        path = os.path.join(config.basedir, "game_beats.log")
+        row = json.dumps(entry, ensure_ascii=False, separators=(",", ":")) + "\n"
+        try:
+            with gal_debug_lock:
+                rows = deque(maxlen=GAL_BEAT_LOG_LIMIT)
+                if os.path.isfile(path):
+                    with open(path, encoding="utf-8", errors="replace") as stream:
+                        rows.extend(stream)
+                if previous is None:
+                    rows.append(row)
+                elif rows and rows[-1] == previous:
+                    rows[-1] = row
+                else:
+                    return
+                _atomic_write_text(path, "".join(rows))
+        except OSError:
+            return
+        return row
 
     def _options_sections():
         # 分组、说明、默认值都在 options_schema.rpy 里；options.txt 只存键值。
@@ -3618,13 +3734,13 @@ init -5 python:
         s.VOICE_ENDPOINT = _cfg("GALGAME_VOICE_ENDPOINT")
         s.VOICE_KEY = _cfg("GALGAME_VOICE_KEY") or s.AI_KEY
         api = (_cfg("GALGAME_VOICE_API", "") or "").strip().lower()
-        if api not in ("openai", "dashscope", "mimo", "openai_official", "other"):
+        if api not in ("openai", "dashscope", "mimo", "deepseek", "openai_official", "other"):
             api = "dashscope" if ("dashscope" in s.VOICE_ENDPOINT or "aliyuncs.com" in s.VOICE_ENDPOINT) else "openai"
         s.VOICE_API = api
         s.VOICE_ENDPOINT = voice_provider_endpoint(api, s.VOICE_ENDPOINT)
-        if api in ("mimo", "openai_official"):
+        if api in ("mimo", "deepseek", "openai_official"):
             s.VOICE_KEY = _cfg("GALGAME_VOICE_KEY")
-        voice_default = "qwen3-tts-flash" if api == "dashscope" else "mimo-v2.5-tts" if api == "mimo" else "tts-1"
+        voice_default = "qwen3-tts-flash" if api == "dashscope" else "mimo-v2.5-tts" if api == "mimo" else "deepseek-tts" if api == "deepseek" else "tts-1"
         s.VOICE_MODEL = _cfg("GALGAME_VOICE_MODEL") or voice_default
         if api == "openai" and not s.VOICE_ENDPOINT:
             # OpenAI 兼容：没填语音端点时从对话端点推导 /audio/speech
@@ -3872,12 +3988,7 @@ init -5 python:
     FRAME_CONF_MIN = 0.4      # 视觉模型置信度低于这个值就不采用
 
     def frame_check_on():
-        if not (DOCTOR_ON and DOCTOR_FRAME):
-            return False
-        if not (DOCTOR_VISION_MODEL or DOCTOR_MODEL):
-            return False
-        endpoint = doctor_endpoint() or ""
-        return bool(doctor_key() or "127.0.0.1" in endpoint or "localhost" in endpoint)
+        return False
 
     def frame_vision_model():
         return DOCTOR_VISION_MODEL or doctor_model()
@@ -3923,10 +4034,9 @@ init -5 python:
         return 920, 1380
 
     def frame_base_layout(count, slot, shot="medium"):
-        """与 script.rpy 的 transform 数值保持一致。"""
+        """后端舞台布局；shot 参数仅为兼容旧调用保留。"""
         if count <= 1:
-            zoom = {"wide": 1.35, "medium": 1.45, "close": 1.6}.get(shot, 1.45)
-            return 0.5, zoom
+            return 0.5, 1.45
         if count == 2:
             return (0.28, 0.72)[min(slot, 1)], 1.35
         return (0.2, 0.5, 0.8)[min(slot, 2)], 1.0
@@ -4156,46 +4266,10 @@ init -5 python:
         renpy.game.persistent.galgame_frame_plans = store_plans
 
     def frame_plan_poll():
-        ready = getattr(renpy.store, "_frame_plan_ready", None)
-        if not ready:
-            return
+        # 旧的异步结果不能覆盖后端布局。
         renpy.store._frame_plan_ready = None
         renpy.store._frame_probe_busy = False
-        probe = ready.get("probe") or {}
-        plans = ready.get("plans") or {}
-        if plans:
-            _frame_store_plans(probe, plans)
-            try:
-                renpy.save_persistent()
-            except Exception as exc:
-                _debug("frame save persistent fail %s" % exc)
-        if ready.get("cast_key") != getattr(renpy.store, "_cur_actor", None):
-            _debug("frame plan stale %s" % ready.get("cast_key"))
-            return
-        meta = getattr(renpy.store, "_dyn_cast_meta", None) or []
-        if not meta or not plans:
-            return
-        changed = False
-        items = []
-        for m in meta:
-            plan = plans.get(m["id"]) or frame_plan_for(
-                m["id"], m["count"], m["slot"], m["w"], m["h"]
-            )
-            if plan:
-                at = frame_transform(m["rel"], m["x"], m["zoom"], plan)
-                if (abs(float(plan.get("dx", 0) or 0)) > 0.5
-                        or abs(float(plan.get("dy", 0) or 0)) > 0.5
-                        or abs(float(plan.get("zoom", 1) or 1) - 1.0) > 0.001):
-                    changed = True
-            else:
-                at = m.get("at")
-            items.append((Image(m["rel"]), at))
-        if changed:
-            renpy.store._dyn_cast = items
-            renpy.restart_interaction()
-            _debug("frame apply %s %s" % (
-                ready.get("source", "vision"), str(plans)[:300],
-            ))
+        renpy.store._frame_probe = None
 
     def frame_probe_worker(probe, png):
         try:
@@ -4389,11 +4463,98 @@ init -5 python:
         name = str(value or "-")
         return name if re.fullmatch(r"[A-Za-z0-9_.:/-]{1,140}", name) else "(custom)"
 
-    def _post_json(url, payload, key, timeout, extra_headers=None, request_kind="json"):
+    def gal_model_body_summary(body, response=False):
+        if not isinstance(body, Mapping):
+            return {"type": type(body).__name__}
+        if not response:
+            format_spec = body.get("response_format")
+            text_spec = body.get("text")
+            if not format_spec and isinstance(text_spec, Mapping):
+                format_spec = text_spec.get("format")
+            mode = format_spec.get("type") if isinstance(format_spec, Mapping) else body.get("output_format")
+            messages = body.get("messages", body.get("input"))
+            summary = {
+                "type": "object",
+                "format": mode if mode in ("json_schema", "json_object", "text") else None,
+                "message_count": len(messages) if isinstance(messages, (builtins.list, list)) else None,
+            }
+            for field in ("max_tokens", "max_completion_tokens", "max_output_tokens", "count"):
+                if type(body.get(field)) is int:
+                    summary[field] = body[field]
+            if type(body.get("stream")) is bool:
+                summary["stream"] = body["stream"]
+            return summary
+
+        summary = {"type": "object"}
+        texts = []
+        refused = False
+        choices = body.get("choices")
+        if isinstance(choices, (builtins.list, list)):
+            summary["choice_count"] = len(choices)
+            for choice in choices:
+                if not isinstance(choice, Mapping):
+                    continue
+                reason = choice.get("finish_reason")
+                if reason in ("stop", "length", "content_filter", "tool_calls", "function_call",
+                              "insufficient_system_resource", "aborted"):
+                    summary.setdefault("finish_reasons", []).append(reason)
+                refused = refused or reason == "content_filter"
+                message = choice.get("message")
+                if not isinstance(message, Mapping):
+                    continue
+                if isinstance(message.get("content"), str):
+                    texts.append(message["content"])
+                refused = refused or bool(message.get("refusal"))
+        output = body.get("output")
+        if isinstance(output, (builtins.list, list)):
+            summary["output_item_count"] = len(output)
+            for item in output:
+                if not isinstance(item, Mapping) or item.get("type") != "message":
+                    continue
+                parts = item.get("content")
+                if not isinstance(parts, (builtins.list, list)):
+                    continue
+                for part in parts:
+                    if not isinstance(part, Mapping):
+                        continue
+                    if part.get("type") == "output_text" and isinstance(part.get("text"), str):
+                        texts.append(part["text"])
+                    refused = refused or part.get("type") == "refusal"
+        status = body.get("status")
+        if status in ("completed", "incomplete", "failed", "in_progress"):
+            summary["status"] = status
+        incomplete = body.get("incomplete_details")
+        if isinstance(incomplete, Mapping):
+            reason = incomplete.get("reason")
+            if reason in ("max_output_tokens", "content_filter"):
+                summary["incomplete_reason"] = reason
+                refused = refused or reason == "content_filter"
+        if isinstance(body.get("content"), str):
+            texts.append(body["content"])
+        if texts or "choices" in body or "output" in body or "content" in body:
+            summary["text_chars"] = sum(len(text) for text in texts)
+            summary["blank"] = not any(text.strip() for text in texts)
+            summary["refused"] = refused
+        batch = body.get("batch") or body.get("result")
+        if isinstance(batch, Mapping):
+            for field in ("beats", "choices"):
+                values = batch.get(field)
+                summary["batch_" + field] = len(values) if isinstance(values, (builtins.list, list)) else None
+        usage = body.get("usage")
+        if isinstance(usage, Mapping):
+            summary["usage"] = {
+                key: usage[key] for key in ("prompt_tokens", "completion_tokens", "input_tokens",
+                                             "output_tokens", "total_tokens")
+                if type(usage.get(key)) is int
+            }
+        return summary
+
+    def _post_json(url, payload, key, timeout, extra_headers=None, request_kind="json", request_id=None):
         _check_url(url, allow_private=True)
+        request_body = json.dumps(payload).encode("utf-8")
         req = urllib.request.Request(
             url,
-            data=json.dumps(payload).encode("utf-8"),
+            data=request_body,
             method="POST",
         )
         req.add_header("Content-Type", "application/json")
@@ -4402,22 +4563,29 @@ init -5 python:
         for hk, hv in (extra_headers or {}).items():
             req.add_header(hk, hv)
 
-        rid = uuid.uuid4().hex
+        rid = request_id or uuid.uuid4().hex
         model = gal_log_model_name(payload.get("model"))
+        debug = _on("GALGAME_DEBUG", "0")
         started = time.monotonic()
-        gal_request_log("event=model.request status=start rid=%s kind=%s model=%s endpoint_host=%s" %
-                        (rid, request_kind, model, voice_log_host(url)))
+        if debug:
+            gal_request_log("event=model.request status=start rid=%s kind=%s model=%s endpoint_host=%s bytes=%d body=%s" %
+                            (rid, request_kind, model, voice_log_host(url), len(request_body),
+                             json.dumps(gal_model_body_summary(payload), separators=(",", ":"))))
+        raw = None
         try:
             with _open_url(req, timeout, allow_private=True) as resp:
                 raw = _read_limited(resp, 20 * 1024 * 1024, time.time() + timeout)
                 code = resp.getcode()
             result = json.loads(raw.decode("utf-8"))
         except Exception as exc:
-            gal_request_log("event=model.request status=error rid=%s error_type=%s http_code=%s latency_ms=%d" %
-                            (rid, type(exc).__name__, getattr(exc, "code", "-"), (time.monotonic()-started)*1000))
+            gal_request_log("event=model.request status=error rid=%s error_type=%s http_code=%s latency_ms=%d body_state=%s bytes=%d" %
+                            (rid, type(exc).__name__, getattr(exc, "code", "-"), (time.monotonic()-started)*1000,
+                             "unavailable" if raw is None else "invalid_json", len(raw or b"")))
             raise
-        gal_request_log("event=model.request status=response rid=%s http_code=%s bytes=%d latency_ms=%d" %
-                        (rid, code, len(raw), (time.monotonic()-started)*1000))
+        if debug:
+            gal_request_log("event=model.request status=response rid=%s http_code=%s bytes=%d latency_ms=%d body=%s" %
+                            (rid, code, len(raw), (time.monotonic()-started)*1000,
+                             json.dumps(gal_model_body_summary(result, response=True), separators=(",", ":"))))
         return result
 
     def _repair_quotes(raw):
@@ -5202,8 +5370,13 @@ init -5 python:
         for idx, p in enumerate(attempts):
             try:
                 data = gal_story_chat(_chat_url(AI_ENDPOINT), p, AI_KEY, "subagent", st.get("cursor", 0), role)
-                last_content = str(data["choices"][0]["message"].get("content") or "")
+                last_content = _story_response_text(data, "json_object")
                 items = _role_lines_from(last_content)
+            except StoryReplyError as exc:
+                if exc.reason == "refused":
+                    raise
+                _debug("subagent %s 第%d次失败：%s" % (role, idx + 1, exc.reason))
+                items = None
             except Exception as exc:
                 _debug("subagent %s 第%d次失败：%s" % (role, idx + 1, exc))
                 items = None
@@ -5243,7 +5416,7 @@ init -5 python:
             "stream": False,
         }
         data = gal_story_chat(_chat_url(AI_ENDPOINT), plain, AI_KEY, "subagent", st.get("cursor", 0), role)
-        content = str(data["choices"][0]["message"].get("content") or "")
+        content = _story_response_text(data, "json_object")
         lines = []
         for raw_line in content.splitlines():
             txt = re.sub(r"^\s*(?:[-*•]|\d+[.、)])\s*", "", raw_line).strip()
@@ -5310,6 +5483,8 @@ init -5 python:
             if is_narrator(character):
                 if "line_id" in beat or beat.get("is_speech") is True:
                     return invalid("invalid_narration:%d" % position)
+                if not isinstance(beat.get("text"), str) or not beat["text"].strip():
+                    return invalid("empty_narration:%d" % position)
                 continue
             index = beat.get("line_id")
             if index is None:
@@ -5432,6 +5607,23 @@ init -5 python:
             except Exception:
                 return "no-response"
 
+        def _bind_candidate(candidate, reasons=None):
+            for field in ("scene_plan", "choices"):
+                values = candidate.get(field)
+                if values is not None and not isinstance(values, (builtins.list, list)):
+                    if reasons is not None:
+                        reasons.append("invalid_" + field)
+                    return False
+            for scene in candidate.get("scene_plan") or []:
+                if not isinstance(scene, Mapping) or any(
+                    scene.get(field) is not None and not isinstance(scene[field], str)
+                    for field in ("time", "place")
+                ):
+                    if reasons is not None:
+                        reasons.append("invalid_scene_plan")
+                    return False
+            return gal_bind_director_lines(candidate.get("beats"), lines, reasons)
+
         batch = None
         content = ""
         for attempt in range(2):
@@ -5440,18 +5632,22 @@ init -5 python:
             failure = "request"
             try:
                 data = gal_story_chat(active_endpoint(), payload, active_key(), "director", st.get("cursor", 0))
-                content = data["choices"][0]["message"]["content"]
+                content = _story_response_text(data, "json_object")
                 failure = "json"
                 candidate = _extract_json(content)
                 reasons = []
-                if not gal_bind_director_lines(candidate.get("beats"), lines, reasons):
+                if not _bind_candidate(candidate, reasons):
                     failure = reasons[0]
                     raise ValueError("director line references invalid")
                 batch = candidate
                 break
             except Exception as exc:
+                if isinstance(exc, StoryReplyError):
+                    failure = exc.reason
                 _debug("director merge attempt=%d reason=%s error=%s %s" %
                        (attempt + 1, failure, type(exc).__name__, _merge_meta(data)))
+                if failure == "refused":
+                    break
                 if isinstance(exc, TimeoutError) or (
                     isinstance(exc, urllib.error.URLError) and isinstance(exc.reason, TimeoutError)
                 ):
@@ -5461,11 +5657,11 @@ init -5 python:
                         {"role": "system", "content": system},
                         {"role": "user", "content": user + chr(10) + gal_director_retry_reason(failure, lines)},
                     ]
-                    if _merge_meta(data).startswith("finish=length "):
+                    if failure == "truncated":
                         payload["max_tokens"] += 600
         if batch is None and content:
             fixed = doctor_repair(content, st, "director")
-            if fixed and gal_bind_director_lines(fixed.get("beats"), lines):
+            if fixed and _bind_candidate(fixed):
                 batch = fixed
         if batch is None:
             if not lines:
@@ -5530,10 +5726,15 @@ init -5 python:
         data["kind"] = kind
         # 每个请求一个文件，多个预取线程同时发也不会互相覆盖
         path = os.path.join(harness_dir(), "request-%s.json" % rid)
+        body = json.dumps(data, ensure_ascii=False)
         try:
-            _atomic_write_text(path, json.dumps(data, ensure_ascii=False))
+            _atomic_write_text(path, body)
         except OSError as exc:
             raise RuntimeError("写 harness 请求失败：%s" % exc)
+        if _on("GALGAME_DEBUG", "0"):
+            gal_request_log("event=harness.body phase=request rid=%s kind=%s bytes=%d body=%s" %
+                            (rid, kind, len(body.encode("utf-8")),
+                             json.dumps(gal_model_body_summary(data), separators=(",", ":"))))
         return rid
 
     def harness_wait(rid, timeout=None):
@@ -5547,6 +5748,7 @@ init -5 python:
             try:
                 with open(path, "r", encoding="utf-8") as f:
                     data = json.load(f)
+                    size = os.fstat(f.fileno()).st_size
             except (OSError, ValueError):
                 continue
             if not hasattr(data, "get"):
@@ -5558,6 +5760,10 @@ init -5 python:
                 os.remove(path)
             except OSError:
                 pass
+            if _on("GALGAME_DEBUG", "0"):
+                gal_request_log("event=harness.body phase=response rid=%s bytes=%d body=%s" %
+                                (rid, size, json.dumps(gal_model_body_summary(data, response=True),
+                                                       separators=(",", ":"))))
             return data
         return None
 
@@ -5865,6 +6071,252 @@ init -5 python:
             return subagent_batch(st, count)
         return harness_batch(st, count) if harness_available() else api_batch(st, count)
 
+    def _story_batch_schema():
+        text = {"type": "string"}
+        integer = {"type": "integer"}
+        boolean = {"type": "boolean"}
+        optional_text = {"type": ["string", "null"]}
+        optional_bool = {"type": ["boolean", "null"]}
+        asset_id = {"type": ["integer", "string", "null"]}
+
+        def obj(**fields):
+            return {
+                "type": "object",
+                "properties": fields,
+                "required": list(fields),
+                "additionalProperties": False,
+            }
+
+        def array(item):
+            return {"type": "array", "items": item}
+
+        cast_names = {"anyOf": [optional_text, array(text)]}
+        return obj(
+            plan=optional_text,
+            chapter=optional_text,
+            ending=optional_text,
+            bgm=asset_id,
+            scene_plan=array(obj(at=integer, time=text, place=text)),
+            beats=array(obj(
+                text=text, character=cast_names, speaker=cast_names,
+                standing=asset_id, standings=array(obj(character=text, standing=asset_id)),
+                bgm=asset_id, is_speech=boolean, time=optional_text, place=optional_text,
+                mood=asset_id, viewpoint_changed=optional_bool,
+                present_characters=array(text),
+            )),
+            choices=array(obj(
+                label=text, hint=optional_text, add=integer, target=optional_text,
+                flag=optional_text, react=optional_text, next=optional_text,
+            )),
+            new_characters=array(obj(
+                id=optional_text, name=text, gender=optional_text, voice=optional_text,
+                voice_prompt=optional_text, voice_name=optional_text, temporary=optional_bool,
+                romance=optional_bool, one_line=optional_text, aliases=array(text),
+                appearance=array(text), speech=array(text), taboo=array(text),
+                standings=array(obj(
+                    id=asset_id, clothes=optional_text, action=optional_text,
+                    expression=optional_text, when=optional_text,
+                )),
+            )),
+        )
+
+    def _validate_story_value(value, schema, strict, path="batch"):
+        if "anyOf" in schema:
+            for alternative in schema["anyOf"]:
+                try:
+                    return _validate_story_value(value, alternative, strict, path)
+                except ValueError:
+                    continue
+            raise ValueError("%s has an invalid type" % path)
+        types = {
+            "object": (builtins.dict, dict),
+            "array": (builtins.list, list),
+            "string": (str,),
+            "integer": (int,),
+            "boolean": (bool,),
+            "null": (type(None),),
+        }
+        expected = schema["type"]
+        if not strict:
+            field = path.rsplit(".", 1)[-1]
+            if expected == "integer" and field in ("at", "add") and isinstance(value, str):
+                try:
+                    value = int(value)
+                except ValueError:
+                    raise ValueError("%s has an invalid type" % path) from None
+            if expected == "array":
+                if value is None:
+                    return []
+                if field in ("aliases", "appearance", "speech", "taboo") and isinstance(value, str):
+                    value = [value]
+        kinds = (expected,) if isinstance(expected, str) else expected
+        if not any(isinstance(value, types[kind]) and (kind != "integer" or type(value) is not bool)
+                   for kind in kinds):
+            raise ValueError("%s has an invalid type" % path)
+        if expected == "array":
+            return [
+                _validate_story_value(item, schema["items"], strict, "%s[%d]" % (path, i))
+                for i, item in enumerate(value)
+            ]
+        if expected == "object":
+            properties = schema["properties"]
+            if strict and value.keys() != properties.keys():
+                raise ValueError("%s has missing or unknown fields" % path)
+            return {
+                key: _validate_story_value(value[key], field, strict, path + "." + key)
+                for key, field in properties.items() if key in value
+            }
+        return value
+
+    def _validate_story_batch(batch, schema, strict):
+        if not strict and isinstance(batch, Mapping) and isinstance(batch.get("beats"), (builtins.list, list)):
+            # Older servers and the repair model use role names as object keys.
+            for beat in batch["beats"]:
+                if isinstance(beat, Mapping) and isinstance(beat.get("standings"), Mapping):
+                    beat["standings"] = [
+                        {"character": name, "standing": sid} for name, sid in beat["standings"].items()
+                    ]
+        batch = _validate_story_value(batch, schema, strict)
+        if not batch.get("beats") or any(not beat.get("text", "").strip() for beat in batch["beats"]):
+            raise ValueError("story batch needs nonempty beats")
+        for beat in batch["beats"]:
+            if "standings" in beat:
+                beat["standings"] = {entry["character"]: entry["standing"] for entry in beat["standings"]
+                                     if "character" in entry and "standing" in entry}
+        return batch
+
+    def _story_request_format(endpoint, model):
+        parts = _url_parts(endpoint)
+        host = parts.hostname if parts else ""
+        deepseek_models = ("deepseek-flash", "deepseek-v4-pro")
+        if host == "api.deepseek.com" and parts.scheme == "https" and model in deepseek_models:
+            if parts.path in ("/chat/completions", "/v1/chat/completions"):
+                return "responses"
+        if host == "api.openai.com":
+            if re.fullmatch(r"gpt-4o-mini(?:-\d{4}-\d{2}-\d{2})?|gpt-4\.1(?:-mini|-nano)?(?:-\d{4}-\d{2}-\d{2})?", model):
+                return "schema"
+            if model in ("gpt-4o", "gpt-4o-2024-08-06", "gpt-4o-2024-11-20"):
+                return "schema"
+            if re.fullmatch(r"gpt-5(?:\.[1-5])?(?:-mini|-nano)?(?:-\d{4}-\d{2}-\d{2})?", model):
+                return "schema"
+            if re.fullmatch(r"gpt-6\.2-(?:astra|sol)(?:-\d{4}-\d{2}-\d{2})?", model):
+                return "schema"
+        alibaba = host in (
+            "dashscope.aliyuncs.com", "dashscope-intl.aliyuncs.com", "dashscope-us.aliyuncs.com",
+        ) or host.endswith(".maas.aliyuncs.com")
+        if alibaba and (model == "qwen4-max" or re.fullmatch(
+            r"qwen3\.(?:7-(?:plus|flash|max)|8-(?:flash|max))(?:-\d{4}-\d{2}-\d{2})?", model
+        )):
+            return "schema"
+        if alibaba and host.endswith(".cn-beijing.maas.aliyuncs.com") and model in (
+            "deepseek-v4.1-flash", "deepseek-v4.1-flash-1017",
+        ):
+            return "schema"
+        return "json_object"
+
+    class StoryReplyError(ValueError):
+        def __init__(self, reason, content=""):
+            super().__init__(reason)
+            self.reason = reason
+            self.content = content
+
+    def _story_response_text(data, mode):
+        if mode == "responses":
+            reason = (data.get("incomplete_details") or {}).get("reason")
+            if reason == "max_output_tokens":
+                raise StoryReplyError("truncated")
+            if reason == "content_filter":
+                raise StoryReplyError("refused")
+            if data.get("status") != "completed":
+                raise StoryReplyError("incomplete")
+            parts = [
+                part for item in (data.get("output") or []) if item.get("type") == "message"
+                for part in (item.get("content") or [])
+            ]
+            if any(part.get("type") == "refusal" for part in parts):
+                raise StoryReplyError("refused")
+            content = "".join(part.get("text") or "" for part in parts if part.get("type") == "output_text")
+        else:
+            choices = data.get("choices") or []
+            if not choices:
+                raise StoryReplyError("blank")
+            choice = choices[0]
+            message = choice.get("message") or {}
+            if message.get("refusal") or choice.get("finish_reason") == "content_filter":
+                raise StoryReplyError("refused")
+            if choice.get("finish_reason") == "length":
+                raise StoryReplyError("truncated")
+            content = message.get("content")
+        if not isinstance(content, str) or not content.strip():
+            raise StoryReplyError("blank")
+        return content
+
+    def _request_story_batch(route, system, prompt, output_tokens, schema):
+        model, endpoint, key = route
+        mode = _story_request_format(endpoint, model)
+        strict = mode != "json_object"
+        if strict:
+            system += (
+                chr(10) + "本轮 JSON 字段与类型以接口 Schema 为准。单拍多人立绘 standings 写成"
+                " [{\"character\":\"A\",\"standing\":1}]，没有时写 []。"
+                "缺省的可空字段用 null，没有成员的数组用 []。"
+            )
+            output_tokens = max(1000, output_tokens)
+        schema_format = {"name": "story_batch", "schema": schema}
+        if mode == "responses":
+            endpoint = "https://api.deepseek.com/responses"
+            token_field = "max_output_tokens"
+            input_field = "input"
+            payload = {
+                "text": {"format": {"type": "json_schema", **schema_format}},
+                "reasoning": {"effort": "low" if AI_THINKING > 0 else "none"},
+            }
+        else:
+            input_field = "messages"
+            token_field = "max_tokens"
+            payload = {"response_format": {"type": "json_object"}, "temperature": 0.75}
+            host = _url_parts(endpoint)
+            host = host.hostname if host else ""
+            if mode == "schema":
+                payload["response_format"] = {
+                    "type": "json_schema", "json_schema": {"strict": True, **schema_format},
+                }
+            if host == "api.openai.com":
+                token_field = "max_completion_tokens"
+                if model.startswith(("gpt-5", "gpt-6", "o1", "o3", "o4")):
+                    payload.pop("temperature")
+            elif host == "api.deepseek.com":
+                payload["thinking"] = {"type": "enabled" if AI_THINKING > 0 else "disabled"}
+            else:
+                payload["enable_thinking"] = AI_THINKING > 0
+                if AI_THINKING > 0:
+                    payload["thinking_budget"] = AI_THINKING
+        payload.update({"model": model, "stream": False, token_field: output_tokens})
+        payload[input_field] = [{"role": "system", "content": system}, {"role": "user", "content": prompt}]
+        for attempt in range(2):
+            rid = uuid.uuid4().hex
+            data = _post_json(endpoint, payload, key, AI_TIMEOUT, request_kind="story", request_id=rid)
+            try:
+                content = _story_response_text(data, mode)
+                try:
+                    batch = json.loads(content) if strict else _extract_json(content)
+                    batch = _validate_story_batch(batch, schema, strict)
+                except ValueError as exc:
+                    raise StoryReplyError("invalid_json", content) from exc
+            except StoryReplyError as exc:
+                gal_request_log("event=story.parse status=rejected rid=%s format=%s attempt=%d reason=%s" %
+                                (rid, mode, attempt + 1, exc.reason))
+                if attempt or exc.reason == "refused":
+                    raise
+                gal_request_log("event=story.parse status=retry rid=%s reason=%s" % (rid, exc.reason))
+                payload[input_field][-1]["content"] = prompt + chr(10) + "只返回一个完整的剧情 JSON 对象。"
+                if exc.reason == "truncated":
+                    payload[token_field] += max(600, output_tokens // 2)
+            else:
+                gal_request_log("event=story.parse status=accepted rid=%s format=%s attempt=%d beats=%d choices=%d" %
+                                (rid, mode, attempt + 1, len(batch["beats"]), len(batch.get("choices") or [])))
+                return batch
+
     def api_batch(st, count=None):
         _full = need_reinject(st)
         _summary = st.get("summary", "")
@@ -5907,80 +6359,56 @@ init -5 python:
             prompt += "这次只给 %d 个 beats。" % count
         if CHOICE_MAX > 0 and st.get("cursor", 0) - st.get("last_choice_turn", -99) >= CHOICE_WINDOW:
             prompt += "这一块给 choices，单次 %d–%d 个选项。" % gal_menu_option_limits()
-        payload = {
-            "model": active_model(),
-            "messages": [
-                {"role": "system", "content": _system_prompt(st, _full, count)},
-                {"role": "user", "content": prompt},
-            ],
-            "temperature": 0.75,
-            "max_tokens": max(300, (count or PLAN_AHEAD) * BEAT_MAX * 2),
-            "response_format": {"type": "json_object"},
-            "stream": False,
-        }
-        if AI_THINKING > 0:
-            payload["enable_thinking"] = True
-            payload["thinking_budget"] = AI_THINKING
-        else:
-            payload["enable_thinking"] = False
-
-        endpoint, key = active_endpoint(), active_key()
+        system = _system_prompt(st, _full, count)
+        output_tokens = max(300, (count or PLAN_AHEAD) * BEAT_MAX * 2)
+        schema = _story_batch_schema()
+        route = (active_model(), active_endpoint(), active_key())
         gal_request_log("event=story.context turn=%d last_choice=%d" % (st.get("cursor", 0), st.get("last_choice_turn", -99)))
+
+        def request(selected):
+            return _request_story_batch(selected, system, prompt, output_tokens, schema)
+
+        def recover(exc):
+            _doctor_note("json", exc.reason)
+            if exc.reason == "refused":
+                raise exc
+            fixed = doctor_repair(exc.content, st, "batch") if exc.content else None
+            if fixed is not None:
+                try:
+                    return _validate_story_batch(fixed, schema, strict=False), _full
+                except ValueError:
+                    gal_request_log("event=story.parse status=error reason=invalid_repair")
+            fixed = doctor_safe_batch(st, exc.reason)
+            if fixed is not None:
+                return _validate_story_batch(fixed, schema, strict=False), False
+            raise exc
+
         try:
-            data = _post_json(endpoint, payload, key, AI_TIMEOUT, request_kind="story")
-        except Exception as exc:
+            batch = request(route)
+        except StoryReplyError as exc:
+            batch, _full = recover(exc)
+        except (OSError, ValueError) as exc:
             _doctor_note("http", exc)
             fixed = doctor_safe_batch(st, exc)
             if fixed:
-                return fixed
+                return _validate_story_batch(fixed, schema, strict=False)
             if not should_fallback(exc):
                 raise
-            payload["model"], endpoint, key = gal_fallback_route()
+            fallback = gal_fallback_route()
             try:
-                data = _post_json(endpoint, payload, key, AI_TIMEOUT, request_kind="story")
-            except Exception as exc2:
+                batch = request(fallback)
+            except StoryReplyError as exc2:
+                batch, _full = recover(exc2)
+            except (OSError, ValueError) as exc2:
                 _doctor_note("http2", exc2)
                 fixed = doctor_safe_batch(st, exc2)
                 if fixed:
-                    return fixed
+                    return _validate_story_batch(fixed, schema, strict=False)
                 raise
-            gal_select_fallback()
-            _debug("fallback to %s" % AI_FALLBACK_MODEL)
-        content = data["choices"][0]["message"]["content"]
-        try:
-            batch = _extract_json(content)
-        except ValueError as exc:
-            gal_request_log("event=story.parse status=retry error_type=%s" % type(exc).__name__)
-            data = _post_json(endpoint, payload, key, AI_TIMEOUT, request_kind="story")
-            content = data["choices"][0]["message"]["content"]
-            try:
-                batch = _extract_json(content)
-            except ValueError as exc2:
-                gal_request_log("event=story.parse status=error error_type=%s" % type(exc2).__name__)
-                _doctor_note("json", exc2)
-                fixed = doctor_repair(content, st, "batch")
-                if not fixed:
-                    raise
-                batch = fixed
-        if not batch.get("beats"):
-            _doctor_note("empty", "no beats")
-            fixed = doctor_repair(content, st, "batch")
-            if not fixed:
-                fixed = doctor_safe_batch(st, "empty beats")
-                if fixed:
-                    return fixed
-                raise ValueError("empty beats")
-            batch = fixed
-        _debug(
-            "ok model=%s beats=%d choices=%d scenes=%s cast=%s"
-            % (
-                AI_MODEL,
-                len(batch.get("beats") or []),
-                len(batch.get("choices") or []),
-                ",".join(batch.get("scenes") or []),
-                ",".join(batch.get("cast") or []),
-            )
-        )
+            else:
+                gal_select_fallback()
+                _debug("fallback to %s" % AI_FALLBACK_MODEL)
+        _debug("story batch beats=%d choices=%d" % (len(batch["beats"]), len(batch.get("choices") or [])))
         if _full:
             batch["_full_inject"] = True
             mark_injected(st)
@@ -6078,10 +6506,12 @@ init -5 python:
                 _recent[_t] = True
         _kept = []
         original_beats = batch.get("beats", [])
+        has_bound_lines = SUBAGENTS and bool(batch.get("subagent_lines"))
         source_indices = []
         for source_index, _b in enumerate(original_beats):
             _k = re.sub(r"\s+", "", str(_b.get("text") or ""))
-            if len(_k) >= 12 and _k in _recent:
+            bound_line = has_bound_lines and _b.get("is_speech") is True
+            if not bound_line and len(_k) >= 12 and _k in _recent:
                 _debug("跳过重复拍：%s" % str(_b.get("text") or "")[:24])
                 continue
             if len(_k) >= 12:
@@ -6879,6 +7309,11 @@ init -5 python:
         s._load_done = True
 
     def gal_clear_line_voice():
+        pending = getattr(store, "gal_late_voice", None)
+        if pending is not None:
+            session = gal_voice_stream.sessions.get(pending[5])
+            if session is not None and session.claimed:
+                session.cancel()
         store.gal_late_voice = None
         _voice.play = None
         _voice.tag = None
@@ -6896,8 +7331,13 @@ init -5 python:
                 or getattr(store, "st", None) is not st or st.get("run_id") != run_id
                 or st.get("cursor") != turn or tuple(st.get("path") or ()) != route
                 or rec.get("voice") != filename):
-            store.gal_late_voice = None
+            gal_clear_line_voice()
             return
+        session = gal_voice_stream.sessions.get(filename)
+        if session is not None and session.live and not session.cancelled:
+            session.claimed = True
+            if gal_stream_voice_tick(session, rec, filename):
+                return
         if not _voice_file_ready(filename):
             if not _voice_pending_has(filename):
                 store.gal_late_voice = None
@@ -6914,38 +7354,168 @@ init -5 python:
         store._last_voice = {"voice": filename, "character": tag, "text": rec.get("text", "")}
         _debug("event=voice.play mode=late turn=%s mono_ms=%d" % (turn, time.monotonic() * 1000))
 
+    def gal_stream_voice_tick(session, rec, filename):
+        tag = str(rec.get("character") or "")
+        volume = GetCharacterVolume(tag)
+        if not volume or tag in persistent._voice_mute:
+            session.cancel()
+            return True
+        if session.failed:
+            if session.submitted:
+                renpy.sound.stop(channel="voice")
+            return session.submitted
+        now = time.monotonic()
+        if session.playing and session.end_at > now + 0.1 and renpy.music.get_pos(channel="voice") is None:
+            session.underruns += 1
+            gal_voice_stage_log("underrun", session)
+        if session.submitted and not session.playing:
+            position = renpy.music.get_pos(channel="voice")
+            if position is not None and position >= 0:
+                session.playing = True
+                gal_voice_stage_log("playing", session)
+                if session.visible is not None:
+                    gal_request_log("event=voice.latency job=%s display_to_play_ms=%d" %
+                                    (session.job, (now - session.visible) * 1000))
+        if session.audio_format is None:
+            return not session.done
+        rate, channels, width = session.audio_format
+        if not session.submitted and not session.done and session.buffered < rate * channels * width // 2:
+            return True
+        renpy.music.get_channel("voice").set_volume(volume)
+        while session.end_at < now + 0.75:
+            pcm = session.take()
+            if pcm is None:
+                break
+            audio = AudioData(gal_voice_stream.wav_bytes(pcm, session.audio_format),
+                              "gal-stream-%s.wav" % session.job)
+            if not session.submitted:
+                renpy.stop_tts()
+                renpy.sound.play(audio, channel="voice", synchro_start=False)
+                session.submitted = True
+                gal_voice_stage_log("submitted", session)
+            else:
+                renpy.music.queue(audio, channel="voice", clear_queue=False, loop=False, tight=True)
+            session.end_at = max(now, session.end_at) + len(pcm) / float(rate * channels * width)
+            voice_duck_start()
+        if session.submitted:
+            if _voice_file_ready(filename):
+                store._last_voice = {"voice": filename, "character": tag, "text": rec.get("text", "")}
+            return True
+        return not session.done
+
+    def gal_stream_voice_interact():
+        pending = getattr(store, "gal_late_voice", None)
+        if pending is None:
+            return
+        session = gal_voice_stream.sessions.get(pending[5])
+        if session is not None and session.submitted and not session.cancelled:
+            _voice.sustain = True
+            _voice.tag = str(pending[4].get("character") or "")
+
+    config.start_interact_callbacks.insert(0, gal_stream_voice_interact)
     config.periodic_callbacks.append(gal_late_voice_tick)
 
+    def gal_beat_log_entry(rec, text, run_id):
+        st = getattr(store, "st", None) or {}
+        is_speech = bool(rec.get("is_speech"))
+        voice_file = rec.get("voice") if is_speech else None
+        if not isinstance(voice_file, str):
+            voice_file = None
+        if not is_speech:
+            voice_state = "not_applicable"
+        elif not VOICE_ON:
+            voice_state = "disabled"
+        elif getattr(store, "gal_late_voice", None) is not None:
+            voice_state = "pending"
+        else:
+            voice_state = "queued" if voice_file else "unavailable"
+        background = getattr(store, "_cur_scene", None) if getattr(store, "_dyn_bg", None) is not None else None
+        current_bgm_id = -1
+        if renpy.music.get_pos(channel="music") is not None:
+            playing_bgm = renpy.music.get_playing(channel="music")
+            current_bgm_id = next((int(bgm_id) for bgm_id, path in BGM_FILES.items() if path == playing_bgm), -1)
+        seen = line_is_read(rec, text, run_id)
+        return {
+            "time": gal_log_timestamp(),
+            "turn": rec.get("turn"),
+            "path": list(rec.get("path") or []),
+            "kind": rec.get("log_kind") or ("speech" if is_speech else "narration"),
+            "scene": rec.get("scene", st.get("scene")),
+            "background": background,
+            "character": rec.get("character") or rec.get("speaker"),
+            "standing_id": rec.get("standing"),
+            "standings": rec.get("standings") or {},
+            "visible_cast": gal_visible_cast(),
+            "voice_id": os.path.splitext(os.path.basename(voice_file))[0] if voice_file else None,
+            "voice_state": voice_state,
+            "read_before": seen,
+            "marked_read": seen,
+            "fully_shown": False,
+            "chapter": st.get("chapter"),
+            "bgm": st.get("bgm"),
+            "current_bgm_id": current_bgm_id,
+            "choice_count": len(rec.get("choices") or []),
+        }
+
     def gal_mark_visible_dialogue(event, interact=True, **kwargs):
-        if event == "show" and interact:
-            row = getattr(store, "gal_visible_dialogue", None)
-            if row is not None:
-                _debug("event=dialogue.show turn=%s mono_ms=%d" %
-                       (row[0].get("turn"), time.monotonic() * 1000))
-        if event == "slow_done" and interact:
-            pending = getattr(store, "gal_visible_dialogue", None)
-            if pending is not None:
-                line_mark_read(*pending)
-                store.gal_visible_dialogue = None
+        if not interact or event not in ("show", "slow_done"):
+            return
+        pending = getattr(store, "gal_visible_dialogue", None)
+        if pending is None:
+            return
+        logged = getattr(store, "gal_visible_beat_log", None)
+        if event == "show":
+            session = gal_voice_stream.sessions.get(pending[0].get("voice"))
+            if session is not None and session.visible is None:
+                session.visible = time.monotonic()
+                gal_voice_stage_log("visible", session)
+            if logged is None and _on("GALGAME_DEBUG", "0"):
+                entry = gal_beat_log_entry(*pending)
+                row = gal_write_beat_log(entry)
+                if row is not None:
+                    store.gal_visible_beat_log = (entry, row)
+        else:
+            line_mark_read(*pending)
+            if logged is not None:
+                entry, row = logged
+                entry["marked_read"] = line_is_read(*pending)
+                entry["fully_shown"] = True
+                gal_write_beat_log(entry, previous=row)
+            store.gal_visible_dialogue = None
 
     config.all_character_callbacks.append(gal_mark_visible_dialogue)
 
     def gal_say_record(who, rec, text, run_id, late_voice=None):
+        rec["visible_cast"] = gal_visible_cast()
         # Keep the unread color until this interaction ends, while retaining
         # fully displayed lines when a load or menu jump interrupts the say.
         store.gal_visible_dialogue = (rec, text, run_id)
+        store.gal_visible_beat_log = None
         if late_voice is not None:
+            session = gal_voice_stream.sessions.get(late_voice)
+            if session is not None:
+                session.claimed = True
+                if session.future is not None and session.future.cancel():
+                    session.future = gal_voice_stream.foreground.submit(_run_voice, [session.work])
             st = store.st
             store.gal_late_voice = (st, tuple(st.get("path") or ()), run_id,
                                     rec.get("turn"), rec, late_voice, renpy.context())
         try:
             renpy.say(who, gal_literal_text(text))
         finally:
+            session = gal_voice_stream.sessions.get(late_voice)
+            if session is not None:
+                session.claimed = False
+                session.cancel()
+                if session.done:
+                    gal_voice_stream.sessions.pop(late_voice, None)
+                if session.submitted:
+                    renpy.sound.stop(channel="voice")
             store.gal_late_voice = None
             store.gal_visible_dialogue = None
+            store.gal_visible_beat_log = None
 
     def play_record(rec, st):
-        _debug("event=beat.enter turn=%s mono_ms=%d" % (rec.get("turn"), time.monotonic() * 1000))
         proposals = rec.pop("new_characters", None)
         if proposals:
             apply_new_characters({"new_characters": proposals})
@@ -7111,7 +7681,8 @@ init -5 python:
                     show_beat(rec)
                     break
             gal_clear_line_voice()
-            reaction = {"turn": pending.get("turn"), "path": st.get("path"), "character": "choice_reaction"}
+            reaction = {"turn": pending.get("turn"), "path": st.get("path"),
+                        "character": "choice_reaction", "log_kind": "choice_reaction"}
             text = pending["text"]
             renpy.store._cur_line_seen = line_is_read(reaction, text, st.get("run_id"))
             try:

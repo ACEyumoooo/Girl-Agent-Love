@@ -4,6 +4,8 @@
 
 Girl Agent Love is a framework that uses Ren'Py as the engine and lets AI write the story in real time. You can use it to build a galgame of your own.
 
+Current version: 1.0-b
+
 
 
 ## Contents
@@ -192,4 +194,3 @@ A: Of course. Even though the framework says "girl", you can tell your AI "I wan
 
 Q: Can I publish a work together with the framework, even commercially?
 A: Yes. The framework itself is under the Apache 2.0 open-source license, which allows free use, modification, and redistribution, including commercial distribution alongside your work; your characters, sprites, backgrounds, scripts, and BGM are yours and you can publish or sell them, as long as you comply with Apache 2.0 and the Ren'Py license. That said, please don't republish the framework under a new name as your own original work, and don't use it to copy someone else's work. For Ren'Py, check and follow its license.
-

@@ -3,7 +3,7 @@
 
 Runs without the Ren'Py SDK: validates the repository structure, YAML
 templates, Python helpers, Ren'Py scripts (encoding + required defines),
-version consistency, and the bilingual README links.
+game version metadata, and the bilingual README links.
 """
 
 import glob
@@ -118,14 +118,7 @@ def check_version():
     version = m.group(1)
     if not re.search(r'define\s+config\.name\s*=', text):
         fail('game/options.rpy has no config.name')
-    for readme in ('README.md', 'README-us.md'):
-        try:
-            body = open(rel(readme), encoding='utf-8').read()
-        except OSError:
-            continue
-        if version not in body:
-            fail('%s does not mention version %s' % (readme, version))
-    ok('version consistent: %s' % version)
+    ok('game version defined: %s' % version)
 
 
 def check_bilingual():

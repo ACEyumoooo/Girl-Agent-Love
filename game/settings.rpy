@@ -104,7 +104,7 @@ init 5 python:
     SETTINGS_ADV_CHOICES = {
         "GALGAME_VOICE_MODE": [("tts", "TTS"), ("clone", "克隆")],
         "GALGAME_VOICE_LANG": [("Chinese", "中文"), ("Japanese", "日语"), ("English", "英文")],
-        "GALGAME_VOICE_API": [("dashscope", "阿里云"), ("mimo", "MiMo"), ("openai_official", "OpenAI"), ("other", "其他")],
+        "GALGAME_VOICE_API": [("dashscope", "阿里云"), ("mimo", "MiMo"), ("deepseek", "DeepSeek 官方"), ("openai_official", "OpenAI"), ("other", "其他")],
         "GALGAME_HOST": [("harness", "Harness"), ("", "直接启动")],
     }
 
@@ -991,8 +991,8 @@ init 5 python:
 
     def settings_voice_api_changed(value):
         """切换语音协议时，把明显不匹配的端点和模型换成对应服务的默认值。"""
-        if value in ("mimo", "openai_official"):
-            model = "mimo-v2.5-tts" if value == "mimo" else "gpt-4o-mini-tts"
+        if value in ("mimo", "deepseek", "openai_official"):
+            model = "mimo-v2.5-tts" if value == "mimo" else "deepseek-tts" if value == "deepseek" else "gpt-4o-mini-tts"
             settings_set("GALGAME_VOICE_MODEL", model, refresh=False)
             return
         if value == "other":

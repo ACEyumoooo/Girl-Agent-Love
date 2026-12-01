@@ -6,7 +6,7 @@ Girl Agent Love 是一个可以通过 Ren'Py 引擎来使用 AI 实时输出的�
 
 Girl Agent Love is a framework that uses Ren'Py as the engine and lets AI write the story in real time. You can use it to build a galgame of your own.
 
-**当前版本：1.0-b**
+**当前版本：1.1-b**
 
 
 
@@ -205,3 +205,11 @@ A:当然可以。框架本身采用 Apache 2.0 开源许可，允许免费使用
 
 Q：为什么UI和UX做的这么烂？
 A：作者不会美术，UI是6.1sol做的，这玩意前端设计懂得都懂，我还回滚了不少。如果你在意这个，可以自己去设计，这个框架保留了设计入口，请尽情发挥！
+
+## 1.1-b 流式语音
+
+百炼 qwen3-tts-flash 直接解析 HTTP SSE，收到可播放音频后开始排入 Ren’Py voice 声道；完整成功后才保存 WAV 缓存。已有完整缓存、历史和收藏继续使用。MiMo 标准 mimo-v2.5-tts 系统音色与 DeepSeek 官方 HTTP PCM 也已接入相同播放层，本轮仅完成模拟协议验证，尚未用其凭据联网实测。
+
+DeepSeek 选择 GALGAME_VOICE_API=deepseek，使用独立的 GALGAME_VOICE_KEY，GALGAME_VOICE_NAME 为 stella 或 tide；接口不使用剧情模型。MiMo 的 Cherry 默认映射到 mimo_default。MiMo 复刻、设计型号和其他兼容接口保留整句合成。
+
+OpenAI 官方 Speech 将于 2027-01-06 退役；本版本此前保留已有整句调用，届时拒绝调用已退役路径。Realtime 的逐字朗读与取消尚未验证，未启用。

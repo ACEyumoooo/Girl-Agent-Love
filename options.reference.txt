@@ -324,7 +324,7 @@ GALGAME_FONT=
 # 十五、调试
 # ============================================================
 
-# 开启后写 ai_debug.log，验收看日志和 savedata/history.json，不要靠截图；关闭则不写日志。
+# 开启后记录调试日志、模型请求摘要和最近 100 条游戏逐拍日志；关闭后停止记录。
 GALGAME_DEBUG=1
 
 # 开启后跳过主菜单直接进游戏，只给自动化流程用；关闭时正常停在主菜单。
@@ -468,3 +468,7 @@ GALGAME_KEY_REPLAY=F9
 # 语音收藏
 GALGAME_KEY_FAV=V
 
+
+# 1.1-b：deepseek 使用官方独立 /v1/tools/tts 与独立语音 Key，音色 stella/tide。
+# 百炼 qwen3-tts-flash、MiMo 标准 mimo-v2.5-tts 系统音色支持增量播放。
+# OpenAI 官方 Speech 于 2027-01-06 退役；Realtime 未启用。
